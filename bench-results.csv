@@ -1,0 +1,8 @@
+alias,engine,http,tok_prompt,tok_gen,tokens_por_seg,ttft_ms,ok
+rocinante-x-12b-v1,llama-cuda,200,19,180,39.65756248669312,94.436,yes
+gemma-4-12b-it-heretic,llama-cuda,200,30,180,34.35164531907017,222.559,yes
+qwen3-vl-2b,llama-tom,200,4,180,156.80016167838892,12.809,yes
+ornith-1.0-9b-heretic-mtp,llama-atomic,200,26,180,55.49302313966577,278.87,yes
+qwen3.6-14b-a3b-fablevibes,llama-atomic,200,26,180,71.2593023080888,399.431,yes
+ternary-bonsai-2-27b,llama-bonsai,200,68,180,37.068944094233814,900.053,yes
+ternary-bonsai-2-27b-heretic,llama-bonsai,200,68,180,38.13426713288471,606.273,yes

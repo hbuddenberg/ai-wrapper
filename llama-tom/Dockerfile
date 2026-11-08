@@ -10,7 +10,7 @@ ENV LIBRARY_PATH=/usr/local/cuda/lib64/stubs
 # Pinned to a commit SHA for reproducible/deterministic builds (the repo's
 # default branch is feature/turboquant-kv-cache; there is NO 'main' branch).
 # Override via --build-arg SOURCE_REF=<ref> or the ENGINE_SOURCE_REF repo var.
-ARG SOURCE_REF=c26cbdffcf6fc9b7430cd6b117757e9a3f70b7ea
+ARG SOURCE_REF=643956891dfdf51aecdbd05ca508dd21e21e8195
 COPY ui.stub.h /tmp/ui.stub.h
 WORKDIR /src
 RUN git init -q . \

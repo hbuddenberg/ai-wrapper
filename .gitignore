@@ -5,3 +5,6 @@ __pycache__/
 data/mongodb/
 data/qdrant/
 data/models/
+api-key
+bench-results.log
+libcublas*.so*

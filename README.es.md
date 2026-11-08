@@ -1,207 +1,110 @@
 # llama-cpp — Electrodoméstico de IA para NUC
 
-Un electrodoméstico de IA auto-alojado con aceleración GPU para un host
-uCore headless (Fedora CoreOS + Podman CDI) con una eGPU NVIDIA RTX 3060
-12 GB. Expone un único endpoint compatible con OpenAI con builds
-deterministas, gestión de engines por hot-swap y auto-inicio con systemd.
+App de IA auto-alojada con aceleración GPU para un host uCore headless
+(Fedora CoreOS + Podman CDI) con eGPU NVIDIA RTX 3060 12 GB. Expone un
+único endpoint compatible con OpenAI con builds deterministas, gestión de
+engine por ranura única (`llama-switch`), benchmark (`llama-bench`) y
+auto-upgrade semanal con timer systemd.
 
 [Readme in English](README.md)
 
 ---
 
-## Arquitectura
+## Arquitectura (v2 — engine único via quadlet)
 
 ```
-Cliente (Odysseus / cualquier cliente compatible con OpenAI)
+Cliente (opencode / curl / cualquier cliente compatible con OpenAI)
   │
-  ▼  puerto 5128 (Tailscale TCP serve)
-ai-wrapper                        ← proxy OpenAI + Director de VRAM
-  │  solo UN engine activo a la vez (guard asyncio)
-  │  detiene el engine activo → 1.5 s liberación VRAM → arranca el nuevo
+  ▼  https://nuc-ai.emperor-betta.ts.net/v1   (funnel Tailscale 443)
+llama-engine.service (quadlet, UN modelo en VRAM a la vez)
+  │  imagen = ghcr.io/hbuddenberg/<engine>:latest
+  │  exec   = regenerado por llama-switch desde models/<alias>/config.toml
   │
-  ├─▶ llama-cuda    :5121   ← ggerganov/llama.cpp upstream
-  ├─▶ llama-atomic  :5122   ← fork con speculative decoding
-  └─▶ llama-tom     :5123   ← fork con TurboQuant KV-cache 3-bit
+  ├─▶ llama-cuda    ← ggml-org/llama.cpp master (upstream stock)
+  ├─▶ llama-tom     ← TheTom/llama-cpp-turboquant (fork TurboQuant)
+  ├─▶ llama-atomic  ← AtomicBot-ai/atomic-llama-cpp-turboquant (fork MTP)
+  └─▶ llama-bonsai  ← PrismML-Eng/llama.cpp rama prism (ternary PQ2_0)
         │
-        └── modelos desde NVMe del host (data/models/<nombre>/)
+        └── modelos en NVMe del host (~/models/<alias>/config.toml)
+
+Funnel secundario: :6443 → 127.0.0.1:6080 (websockify)
 ```
 
-**Esquema de puertos:**
-
-| Servicio    | Puerto | Rol |
-|-------------|--------|------|
-| odysseus    | 5120   | Web UI (externo, opcional) |
-| llama-cuda  | 5121   | Engine (upstream, inactivo hasta que se pida) |
-| llama-atomic| 5122   | Engine (speculative, inactivo hasta que se pida) |
-| llama-tom   | 5123   | Engine (TurboQuant, inactivo hasta que se pida) |
-| ai-wrapper  | 5128   | Proxy compatible con API de OpenAI |
-
-Los engines son **efímeros** — `ai-wrapper` lanza uno a la vez vía el
-socket Podman del host con `--device nvidia.com/gpu=all` (CDI). Solo un
-engine tiene la GPU en cada momento.
+**Auth:** cada pedido requiere `Authorization: Bearer <key>`. La clave
+vive en `~/llama-cpp/api-key` (chmod 600) y `llama-switch` la inyecta en
+el exec del engine. Los clientes (`opencode.json` en nuc-ai, nuc-cachios
+y asus) la llevan en `provider.ai-wrapper.options.apiKey`.
 
 ---
 
-## Inicio rápido
+## Herramientas
 
-### Requisitos
-
-- uCore (Fedora CoreOS) con Podman
-- Driver NVIDIA + spec CDI en `/etc/cdi/nvidia.yaml`
-- RTX 3060 12 GB (Compute Capability 8.6) vía Thunderbolt 3
-- Tailscale (opcional, para exposición en la tailnet)
-
-### Instalación
+### `llama-switch` — gestor de modelo / engine
 
 ```bash
-git clone https://github.com/hbuddenberg/llama-cpp.git
-cd llama-cpp
-./nuc-infra/scripts/release.sh
+llama-switch --list                              # catálogo + activo
+llama-switch gemma-4-12b-it-heretic --set cuda   # cambia y persiste el engine en config.toml
+llama-switch --set ornith-1.0-9b-heretic-mtp atomic  # orden clásico equivalente
 ```
 
-El instalador (`release.sh`) **es el artefacto de release**. Este:
-1. Verifica requisitos (CDI hard-gate, podman.socket, GPU)
-2. Descarga las 4 imágenes pinneadas a `IMAGE_TAG` (default `v1.0.0`)
-3. Genera `.env` con una API key aleatoria (`sk-llama-<hex>`)
-4. Crea un Quadlet de Podman para `ai-wrapper` (auto-inicio con systemd)
-5. Habilita `loginctl enable-linger` (arranca sin login)
-6. Verifica el endpoint y lo expone en Tailscale
+- Lee `~/models/<alias>/config.toml` (engine, ctx, ngl, KV, mmproj,
+  extras) y regenera
+  `~/.config/containers/systemd/llama-engine.container`; luego reinicia
+  `llama-engine.service`.
+- Se niega si el motor está ocupado (health check primero). Backup `.bak`
+  antes de editar.
+- `--set <engine>` persiste la elección en el config.toml del modelo.
 
-### Verificar
+### `llama-bench` — benchmark vía tailnet
 
 ```bash
-# Verificar el endpoint
-curl http://localhost:5128/v1/models \
-  -H "Authorization: Bearer $(grep WRAPPER_API_KEY nuc-infra/.env | cut -d= -f2)"
-
-# Probar un completion
-curl http://localhost:5128/v1/chat/completions \
-  -H "Authorization: Bearer sk-llama-..." \
-  -H "Content-Type: application/json" \
-  -d '{"model":"qwen3.6-14b","messages":[{"role":"user","content":"Hola"}]}'
+llama-bench                                # los 7 modelos; restaura el activo al final
+llama-bench ternary-bonsai-2-27b           # un solo modelo (queda activo)
 ```
+
+- Llama a `https://nuc-ai.emperor-betta.ts.net/v1/chat/completions` por
+  modelo (180 tokens, prompt fijo) y registra tokens/seg (timings nativo
+  de llama.cpp), TTFT y validación de contenido (content **o**
+  reasoning_content — incluye modelos thinking).
+- Resultados: `~/llama-cpp/bench-results.csv` y `~/llama-cpp/bench-results.log`.
+
+### `auto-upgrade.sh` — rebuild semanal (timer systemd)
+
+```bash
+systemctl --user list-timers llama-auto-upgrade.timer   # próxima corrida (dom 05:00)
+~/llama-cpp/auto-upgrade.log                             # historial
+```
+
+- Resuelve los HEADs frescos de los 4 repos vía API de GitHub, patchea los
+  pins `ARG SOURCE_REF`, recompila solo lo que cambió y reinicia el engine
+  **solo si está idle**. Si un build falla, restaura el Dockerfile previo.
+- `Persistent=true` recupera corridas perdidas si la máquina estuvo apagada.
 
 ---
 
-## Cómo usarlo
+## Mapping engine → modelo
 
-### Gestionar el servicio
+| Modelo | Engine | Notas |
+|--------|--------|-------|
+| rocinante-x-12b-v1 (activo) | llama-cuda | Q4_K_M, KV q4_0, ngl 99 |
+| gemma-4-12b-it-heretic | llama-cuda | mmproj visión, thinking (--jinja) |
+| ornith-1.0-9b-heretic-mtp | llama-atomic | MTP draft=3, ctx 131k |
+| qwen3-vl-2b | llama-tom | visión F16 |
+| qwen3.6-14b-a3b-fablevibes | llama-atomic | MoE MXFP4 |
+| ternary-bonsai-2-27b | llama-bonsai | PQ2_0 — SOLO fork prism |
+| ternary-bonsai-2-27b-heretic | llama-bonsai | PQ2_0 — SOLO fork prism |
 
-```bash
-systemctl --user status ai-wrapper       # ver estado
-systemctl --user restart ai-wrapper      # reiniciar
-systemctl --user stop ai-wrapper         # detener
-journalctl --user -u ai-wrapper -f       # logs en vivo
-```
-
-### Actualizar a un nuevo release
-
-Editar `IMAGE_TAG` al principio de `nuc-infra/scripts/release.sh` y volver a ejecutar:
-
-```bash
-./nuc-infra/scripts/release.sh
-```
-
-### Volver al release anterior
-
-```bash
-./nuc-infra/scripts/release.sh --rollback
-```
-
-El estado se registra en `~/.local/state/llama-cpp/releases.log` (JSONL con
-digests de imágenes para rollback byte-idéntico).
-
-### Agregar un modelo
-
-Crear una carpeta bajo `nuc-infra/data/models/`:
-
-```
-data/models/mi-modelo/
-  ├── model.gguf       ← los pesos
-  └── config.toml      ← engine + argumentos
-```
-
-Ejemplo de `config.toml`:
-
-```toml
-[model]
-alias  = "mi-modelo"
-engine = "llama-cuda"     # o llama-atomic / llama-tom
-file   = "model.gguf"
-
-[args]
-ctx_size     = 4096
-n_gpu_layers = 99
-flash_attn   = true
-```
-
-No requiere cambiar código ni compose. `ai-wrapper` descubre los modelos
-por mtime.
-
-### Generar API keys adicionales
-
-```bash
-curl -X POST http://localhost:5128/admin/keys \
-  -H "Authorization: Bearer <bootstrap-key>"
-```
-
-Devuelve `{"key":"sk-llama-<random>"}`. Revocar con `DELETE /admin/keys/<key>`.
-
-### Descargar modelos
-
-```bash
-./nuc-infra/scripts/fetch-models.sh
-```
-
-Requiere `huggingface-cli` (`pip install -U 'huggingface_hub[cli]'`).
+**Reglas Bonsai (KNOWN_ISSUES PrismML):** los cuants ternary PQ2_0/PTQ1_0
+solo son seguros en el fork prism (stock los corrompe en silencio); CUDA
+12.4 requerido (13.3 crashea); `reasoning_effort: high` da HTTP 500 — usar
+`xhigh` o `medium`.
 
 ---
 
-## Componentes
+## Build manual
 
-| Directorio | Descripción | Imagen |
-|------------|-------------|--------|
-| [`nuc-infra/`](nuc-infra/) | Orquestación, configs, scripts (release.sh) | — |
-| [`ai-wrapper/`](ai-wrapper/) | Director de VRAM FastAPI + proxy OpenAI | `ghcr.io/hbuddenberg/ai-wrapper` |
-| [`llama-cuda/`](llama-cuda/) | ggerganov/llama.cpp upstream (CUDA, solo API) | `ghcr.io/hbuddenberg/llama-cuda` |
-| [`llama-atomic/`](llama-atomic/) | Fork con speculative decoding (CUDA, solo API) | `ghcr.io/hbuddenberg/llama-atomic` |
-| [`llama-tom/`](llama-tom/) | Fork con TurboQuant KV-cache 3-bit (CUDA, solo API) | `ghcr.io/hbuddenberg/llama-tom` |
-
-Todas las imágenes de engines son **solo API** (sin web UI): construidas
-con un stub `ui.h`, `-DLLAMA_BUILD_UI=OFF`, `-DGGML_NATIVE=OFF` (portable,
-sin AVX512), `SOURCE_REF` pinneado a SHA para builds deterministas.
-
----
-
-## CI/CD
-
-Cada componente tiene un workflow de GitHub Actions
-(`.github/workflows/deploy.yml`) que construye y sube a GHCR en push a `main`:
-
-| Componente | Imagen |
-|------------|--------|
-| ai-wrapper | `ghcr.io/hbuddenberg/ai-wrapper:latest` |
-| llama-cuda | `ghcr.io/hbuddenberg/llama-cuda:latest` |
-| llama-atomic | `ghcr.io/hbuddenberg/llama-atomic:latest` |
-| llama-tom | `ghcr.io/hbuddenberg/llama-tom:latest` |
-
-Los builds son deterministas — `SOURCE_REF` está pinneado a un commit SHA
-en cada Dockerfile (nunca `main`). Para actualizar un engine, editar el SHA
-y hacer push.
-
----
-
-## Seguridad
-
-- Todas las peticiones a la API requieren un Bearer token (`sk-llama-<hex>`)
-- Multi-key store: la key bootstrap genera keys admin vía `POST /admin/keys`
-- Fail-closed: si no hay key y `ALLOW_ANONYMOUS` no está seteado, el wrapper se niega a arrancar
-- El Quadlet usa `EnvironmentFile=` (secretos no visibles vía `systemctl show`)
-- SELinux: los containers usan `security_opt: label=disable` para el socket podman + GPU
-- Todos los mounts de Podman usan `:z` o `:ro,z`
-
----
-
-## Licencia
-
-MIT
+```bash
+cd ~/llama-cpp/llama-<engine>
+podman build -t ghcr.io/hbuddenberg/llama-<engine>:latest .
+systemctl --user restart llama-engine.service   # aplica en el próximo restart
+```

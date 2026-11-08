@@ -1,0 +1,128 @@
+#!/bin/bash
+# llama-switch — gestor del engine único (un modelo en VRAM a la vez).
+#
+#   llama-switch --list                      lista modelos + engine, marca el activo
+#   llama-switch --set <alias> [engine]      cambia de modelo (engine opcional: tom/atomic/bonsai/cuda)
+#   llama-switch --set <alias> cuda          cambia Y persiste el engine en config.toml
+#
+# Si el motor está ocupado, difiere sin tocar nada.
+set -euo pipefail
+MODELS=~/models
+UNIT=~/.config/containers/systemd/llama-engine.container
+ENGINE_URL=http://127.0.0.1:5123
+
+usage() {
+    echo "uso:"
+    echo "  llama-switch --list                        lista modelos + engine (activo con >)"
+    echo "  llama-switch <alias> --set <engine>        cambia modelo forzando engine (tom|atomic|bonsai|cuda)"
+    echo "  llama-switch --set <alias> [engine]        equivalente, orden clásico"
+    exit 1
+}
+
+# --- resolver engine corto → nombre de imagen ---
+short2full() {
+    case "$1" in
+        tom)    echo llama-tom ;;
+        atomic) echo llama-atomic ;;
+        bonsai) echo llama-bonsai ;;
+        cuda)   echo llama-cuda ;;
+        llama-tom|llama-atomic|llama-bonsai|llama-cuda) echo "$1" ;;
+        *) echo "" ;;
+    esac
+}
+
+# --- --list ---
+if [ "${1:-}" = "--list" ]; then
+    active=$(curl -s --max-time 5 "$ENGINE_URL/v1/models" 2>/dev/null | python3 -c "
+import sys, json
+try: print(json.load(sys.stdin)['data'][0]['id'])
+except: print('?')" 2>/dev/null)
+    for d in "$MODELS"/*/; do
+        a=$(basename "$d")
+        cfg="$d/config.toml"
+        [ -f "$cfg" ] || continue
+        eng=$(grep -oP '^engine\s*=\s*"\K[^"]+' "$cfg")
+        mark="  "
+        [[ "$active" == *"$a"* ]] && mark="> "
+        echo "$mark$a  ($eng)"
+    done | sort
+    echo ""
+    echo "activo: $active"
+    exit 0
+fi
+
+# --- --set: acepta `--set <alias> [engine]` y `<alias> --set <engine>` ---
+if [ "${1:-}" = "--set" ] || [ "${2:-}" = "--set" ]; then
+    if [ "${1:-}" = "--set" ]; then
+        [ -n "${2:-}" ] || usage
+        alias=$2
+        override=${3:-}
+    else
+        alias=$1
+        override=${3:-}
+        [ "${2:-}" = "--set" ] && [ -n "$override" ] || usage
+    fi
+    dir="$MODELS/$alias"
+    [ -f "$dir/config.toml" ] || { echo "ERROR: no existe $dir/config.toml"; exit 1; }
+
+    cfg_engine=$(grep -oP '^engine\s*=\s*"\K[^"]+' "$dir/config.toml")
+    if [ -n "$override" ]; then
+        ENGINE=$(short2full "$override")
+        [ -z "$ENGINE" ] && { echo "ERROR: engine inválido '$override' (usá tom/atomic/bonsai/cuda)"; exit 1; }
+        if [ "$ENGINE" != "$cfg_engine" ]; then
+            sed -i "s|^engine\s*=.*|engine = \"$ENGINE\"|" "$dir/config.toml"
+            echo "config.toml actualizado: $cfg_engine → $ENGINE (persistente)"
+        fi
+    else
+        ENGINE=$cfg_engine
+    fi
+
+    # health: solo proceder si idle o caído
+    health=$(curl -s --max-time 5 "$ENGINE_URL/health" 2>/dev/null | python3 -c "import sys,json;print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null || echo "down")
+    if [ "$health" != "ok" ] && [ "$health" != "down" ]; then
+        echo "DEFER: engine ocupado (health=$health). Reintenta cuando libere."
+        exit 2
+    fi
+
+    # generar Exec desde config.toml
+    eval "$(python3 - "$dir/config.toml" << 'PYEOF'
+import sys, tomllib, shlex
+cfg = tomllib.load(open(sys.argv[1], 'rb'))
+m = cfg['model']; a = cfg.get('args', {})
+parts = ['llama-server', '-m', f'/models/{m["alias"]}/{m["file"]}', '--host', '0.0.0.0', '--port', '8080']
+parts += ['-c', str(a.get('ctx_size', 65536))]
+parts += ['-ngl', str(a.get('n_gpu_layers', 99))]
+if a.get('flash_attn'): parts.append('--flash-attn on')
+if a.get('load_timeout'): parts += ['--timeout', str(a['load_timeout'])]
+if a.get('mmproj'): parts += ['--mmproj', f'/models/{m["alias"]}/{a["mmproj"]}']
+for k, v in [('cache_type_k', '--cache-type-k'), ('cache_type_v', '--cache-type-v')]:
+    if a.get(k): parts += [v, str(a[k])]
+if a.get('batch_size'): parts += ['--batch-size', str(a['batch_size'])]
+if a.get('ubatch_size'): parts += ['--ubatch-size', str(a['ubatch_size'])]
+for extra in a.get('extra', []):
+    parts.append(shlex.quote(extra))
+import base64
+print(f'ENGINE={shlex.quote(m["engine"])}')
+print('EXEC_B64=' + base64.b64encode(' '.join(parts).encode()).decode())
+PYEOF
+)"
+
+    echo "switch → alias=$alias engine=$ENGINE"
+    EXEC=$(echo "$EXEC_B64" | base64 -d)
+    if [ -f ~/llama-cpp/api-key ]; then
+        EXEC="$EXEC --api-key $(cat ~/llama-cpp/api-key)"
+    fi
+    cp "$UNIT" "$UNIT.bak"
+    sed -i "s|^Image=.*|Image=ghcr.io/hbuddenberg/$ENGINE:latest|" "$UNIT"
+    sed -i "s|^Exec=.*|Exec=$EXEC|" "$UNIT"
+    sed -i "s|^Description=.*|Description=llama.cpp server ($alias, engine $ENGINE)|" "$UNIT"
+
+    systemctl --user daemon-reload
+    systemctl --user restart llama-engine.service
+    sleep 3
+    state=$(systemctl --user is-active llama-engine.service)
+    echo "engine: $state — sirviendo $alias en :5123 (engine $ENGINE)"
+    exit 0
+fi
+
+usage
