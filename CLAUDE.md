@@ -11,8 +11,8 @@ repository** (`github.com/hbuddenberg/llama-cpp`) with five top-level
 components, each built and published by its own path-filtered GitHub
 Action (no nested `.git`, no per-subdir remote):
 
+- `ai-wrapper/` — FastAPI "VRAM Director": the single OpenAI-compatible endpoint (port 5128 on the host, published via Tailscale Funnel HTTPS).
 - `nuc-infra/` — orchestration only (podman-compose, configs, scripts). Cloned onto the host.
-- `ai-wrapper/` — FastAPI "VRAM Director": the single OpenAI-compatible endpoint (port 5120 on the host, published on the tailnet via `tailscale serve`).
 - `llama-atomic/` — CUDA build pipeline for the speculative-decoding llama.cpp fork.
 - `llama-tom/` — CUDA build pipeline for the TurboQuant 3-bit KV-cache llama.cpp fork.
 - `llama-cuda/` — CUDA build pipeline for upstream `ggerganov/llama.cpp` (general-purpose engine).
@@ -24,9 +24,12 @@ vestigial; the active CI is the path-filtered set at `.github/workflows/`.
 ## Architecture
 
 Request flow: client (LibreChat / Hermes on nuc-ai / any OpenAI client) →
-`ai-wrapper:5120/v1` → active engine container (`llama-engine`, port 8080).
+`https://<tailnet-hostname>/v1` (or local `http://localhost:5128/v1`) → active engine container (`llama-engine`, port 8080).
 
 Hard rules:
+- **Port and HTTPS rule (NEVER CHANGE)**:
+  - `ai-wrapper` runs on host port **5128** (`5128:8000` in compose) and MUST be published with HTTPS via Tailscale Funnel (`https://nuc-ai.emperor-betta.ts.net/v1`). HTTPS is required for the AI API.
+  - `odysseus` (separate appliance container) stays on host port **5120** (HTTP only, does NOT require HTTPS). Do NOT move ai-wrapper back to 5120.
 - **VRAM isolation**: the engine containers must NEVER run concurrently. ai-wrapper
   stops the active engine, sleeps 1.5s (NVIDIA driver eGPU memory release),
   then `podman run`s the target via the host Podman socket with

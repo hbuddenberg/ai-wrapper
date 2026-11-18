@@ -7,8 +7,10 @@ configuration. Clone it directly onto the host.
 ## Architecture
 
 - `ai-wrapper` is the **single OpenAI-compatible endpoint** of the appliance
-  (host port **5120**, also published on the tailnet). LibreChat, Hermes on
+  (host port **5128**, published via Tailscale Funnel HTTPS). LibreChat, Hermes on
   nuc-ai and any other OpenAI client all talk to it.
+- **Port Rule**: `ai-wrapper` runs on host port `5128` (HTTPS required via Funnel).
+  `odysseus` runs on host port `5120` (HTTP only, no HTTPS needed).
 - The inference engines (`llama-atomic`, `llama-tom`) are **not** compose
   services: ai-wrapper launches them on demand through the host Podman socket
   and guarantees only one ever holds the GPU (strict VRAM isolation with a
@@ -25,7 +27,7 @@ cp env.example .env            # then fill in the secrets
 podman pull ghcr.io/$GH_USER/llama-atomic:latest
 podman pull ghcr.io/$GH_USER/llama-tom:latest
 podman-compose up -d
-./scripts/tailscale-expose.sh  # publish port 5120 on the tailnet
+./scripts/tailscale-expose.sh  # publish HTTPS endpoint via Tailscale Funnel
 ```
 
 The rootless Podman socket must be enabled on the host:
@@ -34,17 +36,17 @@ The rootless Podman socket must be enabled on the host:
 systemctl --user enable --now podman.socket
 ```
 
-To make the tailscale serve mapping persistent across reboots on uCore,
-create a systemd unit that runs `scripts/tailscale-expose.sh` after
-`tailscaled.service`.
+To make the tailscale serve/funnel mapping persistent across reboots on uCore,
+`tailscale funnel --bg` persists in tailscaled state.
 
 ## Endpoints
 
-| Service    | URL                                     |
-| ---------- | --------------------------------------- |
-| LibreChat  | `http://<host>:3000`                    |
-| AI API     | `http://<host>:5120/v1` (Bearer auth)   |
-| AI API (tailnet) | `http://<tailnet-hostname>:5120/v1` |
+| Service         | URL                                                |
+| --------------- | -------------------------------------------------- |
+| LibreChat       | `http://<host>:3000`                               |
+| Odysseus        | `http://<host>:5120` (HTTP only)                   |
+| AI API (local)  | `http://localhost:5128/v1` (Bearer auth)           |
+| AI API (HTTPS)  | `https://<tailnet-hostname>/v1` (Tailscale Funnel) |
 
 ## Memory budget (idle)
 

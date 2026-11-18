@@ -320,13 +320,13 @@ expose_and_summary() {
 
   local ts_hostname=""
   if command -v tailscale >/dev/null 2>&1; then
-    # Expose port 5128 on the tailnet
-    if tailscale serve status 2>/dev/null | grep -q 5128; then
-      log "tailscale serve already exposing :5128"
+    # Expose ai-wrapper on 5128 via HTTPS Funnel (RULE: ai-wrapper on 5128 with HTTPS; odysseus on 5120 HTTP)
+    if tailscale funnel status 2>/dev/null | grep -q 5128; then
+      log "tailscale funnel already exposing :5128"
     else
-      tailscale serve --bg --tcp 5128 "tcp://127.0.0.1:5128" 2>/dev/null \
-        && log "tailscale serve: :5128 exposed" \
-        || warn "tailscale serve failed (non-fatal)"
+      (tailscale funnel --bg "http://127.0.0.1:5128" 2>/dev/null || tailscale serve --bg --https 443 "http://127.0.0.1:5128" 2>/dev/null) \
+        && log "tailscale funnel: :5128 exposed via HTTPS" \
+        || warn "tailscale expose failed (non-fatal)"
     fi
     ts_hostname="$(tailscale status --json 2>/dev/null \
       | grep -o '"DNSName":"[^"]*"' | head -1 | cut -d'"' -f4 || true)"
