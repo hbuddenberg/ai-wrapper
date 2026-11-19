@@ -839,19 +839,17 @@ async def chat_completions(request: Request):
 
     _inject_default_max_tokens(body, alias, registry[alias])
 
-    if body.get("stream"):
-        # The generator owns the acquire/in-flight lifecycle. During engine
-        # swaps, it yields periodic SSE comment pings (": keep-alive\n\n") so
-        # clients like Chatbox/NextChat do not trip TTFB/connect timeouts
-        # while waiting for large weights to load across the eGPU bus.
-        return StreamingResponse(
-            stream_with_swap(alias, registry[alias], body, request),
-            media_type="text/event-stream")
-
-    # Non-streaming path: swap and acquire before sending the upstream response.
+    # Swap (if needed) and register this request as in-flight, atomically
     await acquire_engine(alias, registry[alias])
 
     upstream = f"http://{ENGINE_CONTAINER}:{ENGINE_PORT}/v1/chat/completions"
+    if body.get("stream"):
+        # The generator owns the in-flight slot: it releases it when the
+        # stream ends, errors, or the client disconnects.
+        return StreamingResponse(
+            stream_upstream(upstream, body, request),
+            media_type="text/event-stream")
+
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
             r = await client.post(upstream, json=body)
@@ -863,31 +861,10 @@ async def chat_completions(request: Request):
         await release_engine()
 
 
-async def stream_with_swap(alias: str, entry: dict, body: dict, request: Request):
-    """Acquire engine with SSE keep-alive comments during swaps, then stream from upstream."""
-    engine_acquired = False
+async def stream_upstream(url: str, body: dict, request: Request):
     try:
-        # Keep-alive loop: while the engine acquires (potential model swap & weight load),
-        # emit periodic SSE comments every 1s. Lines starting with ':' are ignored by
-        # standard SSE parsers per RFC 8895, but keep the TCP connection warm and reset TTFB timers.
-        acquire_task = asyncio.create_task(acquire_engine(alias, entry))
-        while not acquire_task.done():
-            yield b": keep-alive\n\n"
-            try:
-                await asyncio.wait_for(asyncio.shield(acquire_task), timeout=1.0)
-            except asyncio.TimeoutError:
-                pass
-            if await request.is_disconnected():
-                acquire_task.cancel()
-                return
-
-        # Await completion to propagate any startup/health-check exceptions
-        await acquire_task
-        engine_acquired = True
-
-        upstream = f"http://{ENGINE_CONTAINER}:{ENGINE_PORT}/v1/chat/completions"
         async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
-            async with client.stream("POST", upstream, json=body) as r:
+            async with client.stream("POST", url, json=body) as r:
                 if r.status_code != 200:
                     detail = (await r.aread())[:4096].decode(errors="replace")
                     yield f"data: {json.dumps({'error': detail})}\n\n".encode()
@@ -896,10 +873,6 @@ async def stream_with_swap(alias: str, entry: dict, body: dict, request: Request
                     if await request.is_disconnected():
                         break
                     yield chunk
-    except Exception as exc:
-        log.error("Streaming error for model %s: %s", alias, exc)
-        yield f"data: {json.dumps({'error': {'message': str(exc)}})}\n\n".encode()
     finally:
-        if engine_acquired:
-            await release_engine()
+        await release_engine()
 
