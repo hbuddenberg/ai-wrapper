@@ -827,6 +827,37 @@ def _inject_default_max_tokens(body: dict, alias: str, entry: dict) -> None:
     log.info("Default max_tokens injected: model=%s value=%d source=%s", alias, limit, source)
 
 
+def _normalize_messages(messages: list) -> list:
+    """Merge consecutive messages with the same role (e.g. user/user) so strict
+    Jinja chat templates (like Rocinante, Command-R, Llama-3) don't throw
+    'conversation roles must alternate user/assistant' exceptions."""
+    if not isinstance(messages, list) or not messages:
+        return messages
+    normalized = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            normalized.append(msg)
+            continue
+        role = msg.get("role")
+        content = msg.get("content")
+        if (
+            normalized
+            and isinstance(normalized[-1], dict)
+            and normalized[-1].get("role") == role
+            and role in ("user", "assistant")
+        ):
+            prev_content = normalized[-1].get("content")
+            if isinstance(prev_content, str) and isinstance(content, str):
+                normalized[-1]["content"] = f"{prev_content}\n\n{content}"
+            elif isinstance(prev_content, list) and isinstance(content, list):
+                normalized[-1]["content"] = prev_content + content
+            else:
+                normalized.append(dict(msg))
+        else:
+            normalized.append(dict(msg))
+    return normalized
+
+
 @app.post("/v1/chat/completions")
 @app.post("/chat/completions")
 async def chat_completions(request: Request):
@@ -838,6 +869,8 @@ async def chat_completions(request: Request):
         raise HTTPException(404, f"Unknown model {alias!r}. Available: {list(registry)}")
 
     _inject_default_max_tokens(body, alias, registry[alias])
+    if "messages" in body:
+        body["messages"] = _normalize_messages(body["messages"])
 
     # Swap (if needed) and register this request as in-flight, atomically
     await acquire_engine(alias, registry[alias])
@@ -866,8 +899,12 @@ async def stream_upstream(url: str, body: dict, request: Request):
         async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
             async with client.stream("POST", url, json=body) as r:
                 if r.status_code != 200:
-                    detail = (await r.aread())[:4096].decode(errors="replace")
-                    yield f"data: {json.dumps({'error': detail})}\n\n".encode()
+                    raw = (await r.aread())[:4096].decode(errors="replace")
+                    try:
+                        err_payload = json.loads(raw)
+                    except Exception:
+                        err_payload = {"error": {"message": raw, "code": r.status_code}}
+                    yield f"data: {json.dumps(err_payload)}\n\n".encode()
                     return
                 async for chunk in r.aiter_bytes():
                     if await request.is_disconnected():
