@@ -1,0 +1,23 @@
+[providers.agy]
+binary = "/var/home/hbuddenberg/.local/bin/agy"
+fallback_binary = "agy"
+max_concurrency = 2
+timeout_s = 300
+
+[providers.agy.models]
+"gemini-4-hydrogen" = { context_length = 1048576, default_effort = "medium", supports_effort = true }
+"gemini-3.8-flash" = { context_length = 1048576, default_effort = "medium", supports_effort = true }
+"claude-sonnet-4-6" = { context_length = 200000, supports_effort = false }
+"claude-opus-4-6-thinking" = { context_length = 200000, supports_effort = false }
+"gpt-oss-120b-medium" = { context_length = 131072, supports_effort = false }
+
+[providers.claude]
+binary = "/var/home/hbuddenberg/.local/bin/claude"
+fallback_binary = "claude"
+max_concurrency = 2
+timeout_s = 300
+
+[providers.claude.models]
+"claude-opus-5-5" = { context_length = 200000, default_effort = "medium", supports_effort = true }
+"claude-sonnet-5-5" = { context_length = 200000, default_effort = "medium", supports_effort = true }
+"claude-haiku-5-5" = { context_length = 200000, default_effort = "medium", supports_effort = true }
