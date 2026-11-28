@@ -1,3 +1,8 @@
+# Coding agents exposed as chat models through ACP (Agent Client Protocol).
+# Safety controls (no agent-side tools, every permission rejected, locked
+# settings, no connectors) are enforced in acp_proxy.py, not here.
+# reasoning_effort/effort from the request overrides default_effort.
+
 [providers.agy]
 binary = "/var/home/hbuddenberg/.local/bin/agy"
 fallback_binary = "agy"
@@ -14,10 +19,11 @@ timeout_s = 300
 [providers.claude]
 binary = "/var/home/hbuddenberg/.local/bin/claude"
 fallback_binary = "claude"
+acp_adapter = "claude-agent-acp"
 max_concurrency = 2
 timeout_s = 300
 
 [providers.claude.models]
-"claude-opus-5-5" = { context_length = 200000, default_effort = "medium", supports_effort = true }
-"claude-sonnet-5-5" = { context_length = 200000, default_effort = "medium", supports_effort = true }
-"claude-haiku-5-5" = { context_length = 200000, default_effort = "medium", supports_effort = true }
+"claude-opus-5-5" = { acp_model = "opus", context_length = 200000, default_effort = "medium", supports_effort = true }
+"claude-sonnet-5-5" = { acp_model = "sonnet", context_length = 200000, default_effort = "medium", supports_effort = true }
+"claude-haiku-5-5" = { acp_model = "haiku", context_length = 200000, default_effort = "medium", supports_effort = true }
