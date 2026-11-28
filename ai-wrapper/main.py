@@ -11,8 +11,11 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import sys
+import time
 import tomllib
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -34,6 +37,9 @@ ALLOW_ANONYMOUS = os.getenv("ALLOW_ANONYMOUS", "").lower() == "true"
 # Multi-key store: the env API_KEY (bootstrap, not revocable via API) plus any
 # persisted keys in KEYS_FILE (minted via POST /admin/keys, individually revocable).
 KEYS_FILE = Path(os.getenv("KEYS_FILE", "/app/api_keys.txt"))
+CLI_PROVIDERS_FILE = Path(os.getenv("CLI_PROVIDERS_FILE", str(Path(__file__).parent / "cli_providers.toml")))
+CLI_PROMPT_ARG_LIMIT = 4000
+CLI_DEFAULT_TIMEOUT_S = 300.0
 
 
 def _load_keys() -> set:
@@ -138,6 +144,82 @@ _registry: dict[str, dict] = {}
 # Fix 3: per-file mtime signature instead of directory mtime
 _registry_sig: dict[str, float] = {}
 _schema_cache: dict[str, set[str]] = {}
+_cli_registry: dict[str, dict] = {}
+_cli_registry_mtime: float | None = None
+_cli_semaphores: dict[str, asyncio.Semaphore] = {}
+
+
+def scan_cli_registry() -> dict[str, dict]:
+    """Load CLI-backed proxy models from CLI_PROVIDERS_FILE with mtime caching."""
+    global _cli_registry, _cli_registry_mtime
+    try:
+        mtime = CLI_PROVIDERS_FILE.stat().st_mtime
+    except FileNotFoundError:
+        _cli_registry = {}
+        _cli_registry_mtime = None
+        return {}
+
+    if _cli_registry_mtime == mtime:
+        return _cli_registry
+
+    try:
+        with CLI_PROVIDERS_FILE.open("rb") as f:
+            cfg = tomllib.load(f)
+    except Exception as exc:
+        log.error("Failed to load CLI providers from %s: %s", CLI_PROVIDERS_FILE, exc)
+        return _cli_registry
+
+    providers = cfg.get("providers", {})
+    parsed: dict[str, dict] = {}
+    for provider_name, pdata in providers.items():
+        if not isinstance(pdata, dict):
+            continue
+        binary = str(pdata.get("binary") or provider_name)
+        fallback_binary = str(pdata.get("fallback_binary") or provider_name)
+        max_conc = max(1, int(pdata.get("max_concurrency", 2)))
+        timeout_s = float(pdata.get("timeout_s", CLI_DEFAULT_TIMEOUT_S))
+        models = pdata.get("models", {})
+        if not isinstance(models, dict):
+            continue
+        for model_id, mdata in models.items():
+            ctx_len = int(mdata.get("context_length", 128000)) if isinstance(mdata, dict) else 128000
+            parsed[model_id] = {
+                "provider": provider_name,
+                "binary": binary,
+                "fallback_binary": fallback_binary,
+                "max_concurrency": max_conc,
+                "timeout_s": timeout_s,
+                "context_length": ctx_len,
+            }
+    _cli_registry = parsed
+    _cli_registry_mtime = mtime
+    _cli_semaphores.clear()
+    return _cli_registry
+
+
+def _get_cli_semaphore(provider: str, max_concurrency: int) -> asyncio.Semaphore:
+    sem = _cli_semaphores.get(provider)
+    if sem is None:
+        sem = asyncio.Semaphore(max(1, max_concurrency))
+        _cli_semaphores[provider] = sem
+    return sem
+
+
+def _resolve_cli_binary(entry: dict) -> str:
+    """Resolve CLI binary from configured path or PATH."""
+    for candidate in (entry.get("binary", ""), entry.get("fallback_binary", ""), entry.get("provider", "")):
+        if not candidate:
+            continue
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+        found = shutil.which(candidate)
+        if found:
+            return found
+    raise HTTPException(
+        503,
+        f"CLI binary for provider {entry.get('provider')!r} not found "
+        f"(checked {entry.get('binary')!r} and PATH)",
+    )
 
 
 def _validate_args(args: dict, cfg_path: Path | str, schema_flags: set[str] | None = None) -> bool:
@@ -717,6 +799,27 @@ async def list_models(request: Request):
             "modalities": ["text", "image"] if has_vision else ["text"],
         }
         items.append(m_item)
+    for model_id, centry in scan_cli_registry().items():
+        items.append({
+            "id": model_id,
+            "name": model_id,
+            "object": "model",
+            "owned_by": centry["provider"],
+            "context_length": centry["context_length"],
+            "supports_vision": False,
+            "supports_tools": True,
+            "supports_function_calling": True,
+            "supports_reasoning": False,
+            "supports_reasoning_effort": False,
+            "capabilities": {
+                "vision": False,
+                "tools": True,
+                "function_calling": True,
+                "reasoning": False,
+                "reasoning_effort": False,
+            },
+            "modalities": ["text"],
+        })
     return {
         "object": "list",
         "data": items,
@@ -858,6 +961,194 @@ def _normalize_messages(messages: list) -> list:
     return normalized
 
 
+def _extract_message_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+        return "\n".join(p for p in parts if p)
+    return "" if content is None else str(content)
+
+
+def _format_cli_prompt(messages: list) -> str:
+    """Convert OpenAI messages list into a consolidated CLI prompt."""
+    if not isinstance(messages, list):
+        return ""
+    system_parts: list[str] = []
+    turn_parts: list[str] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", "user")).lower()
+        text = _extract_message_text(msg.get("content"))
+        if role == "system":
+            if text:
+                system_parts.append(text)
+        elif role == "user":
+            turn_parts.append(f"[User]: {text}")
+        elif role == "assistant":
+            turn_parts.append(f"[Assistant]: {text}")
+        else:
+            turn_parts.append(f"[{role.capitalize()}]: {text}")
+
+    prompt = ""
+    if system_parts:
+        prompt += "[System Instructions]\n" + "\n\n".join(system_parts) + "\n\n"
+    prompt += "\n".join(turn_parts)
+    return prompt.strip()
+
+
+def _build_cli_command(entry: dict, model_id: str, prompt: str) -> tuple[list[str], bytes | None]:
+    """Build CLI argv and optional stdin bytes (for prompts > CLI_PROMPT_ARG_LIMIT)."""
+    bin_path = _resolve_cli_binary(entry)
+    provider = entry["provider"]
+    use_stdin = len(prompt) > CLI_PROMPT_ARG_LIMIT
+
+    if provider == "agy":
+        timeout_s = int(entry.get("timeout_s", CLI_DEFAULT_TIMEOUT_S))
+        if use_stdin:
+            cmd = [
+                bin_path, "-p", "--input-format", "text",
+                "--model", model_id,
+                "--dangerously-skip-permissions",
+                "--print-timeout", f"{timeout_s}s",
+            ]
+            return cmd, prompt.encode("utf-8")
+        cmd = [
+            bin_path, "-p", prompt,
+            "--model", model_id,
+            "--dangerously-skip-permissions",
+            "--print-timeout", f"{timeout_s}s",
+        ]
+        return cmd, None
+
+    if use_stdin:
+        cmd = [
+            bin_path, "-p", "--input-format", "text",
+            "--model", model_id,
+            "--dangerously-skip-permissions",
+        ]
+        return cmd, prompt.encode("utf-8")
+    cmd = [
+        bin_path, "-p", prompt,
+        "--model", model_id,
+        "--dangerously-skip-permissions",
+    ]
+    return cmd, None
+
+
+async def _run_cli_completion(model_id: str, entry: dict, prompt: str) -> JSONResponse:
+    cmd, stdin_bytes = _build_cli_command(entry, model_id, prompt)
+    sem = _get_cli_semaphore(entry["provider"], entry.get("max_concurrency", 2))
+    timeout_s = float(entry.get("timeout_s", CLI_DEFAULT_TIMEOUT_S)) + 10.0
+
+    async with sem:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            await _kill_and_reap(proc)
+            raise HTTPException(504, f"CLI provider {entry['provider']!r} timed out after {timeout_s}s")
+        except asyncio.CancelledError:
+            await _kill_and_reap(proc)
+            raise
+
+    if proc.returncode != 0:
+        err_txt = err_b.decode("utf-8", errors="replace").strip() or out_b.decode("utf-8", errors="replace").strip()
+        raise HTTPException(502, f"CLI provider {entry['provider']!r} failed (rc={proc.returncode}): {err_txt}")
+
+    content = out_b.decode("utf-8", errors="replace").strip()
+    return JSONResponse({
+        "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model_id,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        },
+    })
+
+
+async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, request: Request):
+    cmd, stdin_bytes = _build_cli_command(entry, model_id, prompt)
+    sem = _get_cli_semaphore(entry["provider"], entry.get("max_concurrency", 2))
+    chat_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    created = int(time.time())
+
+    async with sem:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            if stdin_bytes is not None and proc.stdin is not None:
+                proc.stdin.write(stdin_bytes)
+                await proc.stdin.drain()
+                proc.stdin.close()
+
+            while True:
+                if await request.is_disconnected():
+                    await _kill_and_reap(proc)
+                    return
+                chunk = await proc.stdout.read(1024)
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", errors="replace")
+                payload = {
+                    "id": chat_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(payload)}\n\n".encode()
+
+            rc = await proc.wait()
+            if rc != 0:
+                err_b = await proc.stderr.read() if proc.stderr else b""
+                err_txt = err_b.decode("utf-8", errors="replace").strip()
+                yield f"data: {json.dumps({'error': {'message': err_txt or f'CLI exited with code {rc}', 'code': 502}})}\n\n".encode()
+                return
+
+            done_payload = {
+                "id": chat_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_id,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            }
+            yield f"data: {json.dumps(done_payload)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+        except asyncio.CancelledError:
+            await _kill_and_reap(proc)
+            raise
+        except Exception as exc:
+            await _kill_and_reap(proc)
+            log.error("CLI streaming error for %s: %s", model_id, exc)
+            yield f"data: {json.dumps({'error': {'message': str(exc), 'code': 500}})}\n\n".encode()
+
+
 @app.post("/v1/chat/completions")
 @app.post("/chat/completions")
 async def chat_completions(request: Request):
@@ -866,7 +1157,17 @@ async def chat_completions(request: Request):
     alias = body.get("model")
     registry = scan_registry()
     if alias not in registry:
-        raise HTTPException(404, f"Unknown model {alias!r}. Available: {list(registry)}")
+        cli_registry = scan_cli_registry()
+        if alias in cli_registry:
+            prompt = _format_cli_prompt(body.get("messages", []))
+            if body.get("stream"):
+                return StreamingResponse(
+                    _stream_cli_completion(alias, cli_registry[alias], prompt, request),
+                    media_type="text/event-stream",
+                )
+            return await _run_cli_completion(alias, cli_registry[alias], prompt)
+        available = list(registry) + list(cli_registry)
+        raise HTTPException(404, f"Unknown model {alias!r}. Available: {available}")
 
     _inject_default_max_tokens(body, alias, registry[alias])
     if "messages" in body:
