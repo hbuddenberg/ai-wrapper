@@ -1042,6 +1042,14 @@ def _build_cli_command(entry: dict, model_id: str, prompt: str) -> tuple[list[st
     return cmd, None
 
 
+def _build_cli_env(entry: dict) -> dict[str, str]:
+    env = os.environ.copy()
+    if entry.get("provider") == "claude":
+        # claude CLI refuses --dangerously-skip-permissions as root unless IS_SANDBOX=1
+        env["IS_SANDBOX"] = "1"
+    return env
+
+
 async def _run_cli_completion(model_id: str, entry: dict, prompt: str) -> JSONResponse:
     cmd, stdin_bytes = _build_cli_command(entry, model_id, prompt)
     sem = _get_cli_semaphore(entry["provider"], entry.get("max_concurrency", 2))
@@ -1050,6 +1058,7 @@ async def _run_cli_completion(model_id: str, entry: dict, prompt: str) -> JSONRe
     async with sem:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
+            env=_build_cli_env(entry),
             stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -1097,6 +1106,7 @@ async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, reques
     async with sem:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
+            env=_build_cli_env(entry),
             stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

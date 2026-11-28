@@ -233,3 +233,11 @@ def test_chat_completions_cli_nonzero_exit_returns_502(monkeypatch):
 
     assert resp.status_code == 502
     assert "OAuth token expired" in resp.json()["detail"]
+
+
+def test_build_cli_env_sets_is_sandbox_for_claude():
+    """S3: claude CLI needs IS_SANDBOX=1 when running as root inside container."""
+    claude_env = main._build_cli_env({"provider": "claude"})
+    assert claude_env.get("IS_SANDBOX") == "1"
+    agy_env = main._build_cli_env({"provider": "agy"})
+    assert "IS_SANDBOX" not in agy_env or agy_env.get("IS_SANDBOX") == main.os.environ.get("IS_SANDBOX")
