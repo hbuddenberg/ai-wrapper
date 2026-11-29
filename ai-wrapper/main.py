@@ -1444,6 +1444,16 @@ async def chat_completions(request: Request):
         for tool_key in ("tools", "tool_choice", "parallel_tool_calls"):
             body.pop(tool_key, None)
 
+    stops = body.get("stop")
+    if stops is None:
+        body["stop"] = ["<|im_end|>", "<|endoftext|>"]
+    elif isinstance(stops, str):
+        if "<|im_end|>" not in stops:
+            body["stop"] = [stops, "<|im_end|>"]
+    elif isinstance(stops, list):
+        if "<|im_end|>" not in stops:
+            stops.append("<|im_end|>")
+
     # Swap (if needed) and register this request as in-flight, atomically
     await acquire_engine(alias, registry[alias])
 
