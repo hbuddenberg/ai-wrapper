@@ -74,6 +74,9 @@ def test_v1_models_includes_cli_and_gguf_models(monkeypatch, tmp_path):
     assert "gemini-4-hydrogen-high" in by_id
     assert by_id["gemini-4-hydrogen-high"]["owned_by"] == "agy"
     assert by_id["gemini-4-hydrogen-high"]["context_length"] == 1048576
+    assert by_id["gemini-4-hydrogen-high"]["supports_tools"] is True
+    assert by_id["gemini-4-hydrogen-high"]["supports_reasoning"] is True
+    assert by_id["gemini-4-hydrogen-high"]["supports_reasoning_effort"] is True
     assert "claude-3-7-sonnet" in by_id
     assert by_id["claude-3-7-sonnet"]["owned_by"] == "claude"
     assert by_id["claude-3-7-sonnet"]["context_length"] == 200000

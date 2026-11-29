@@ -810,14 +810,14 @@ async def list_models(request: Request):
             "supports_vision": False,
             "supports_tools": True,
             "supports_function_calling": True,
-            "supports_reasoning": False,
-            "supports_reasoning_effort": False,
+            "supports_reasoning": True,
+            "supports_reasoning_effort": True,
             "capabilities": {
                 "vision": False,
                 "tools": True,
                 "function_calling": True,
-                "reasoning": False,
-                "reasoning_effort": False,
+                "reasoning": True,
+                "reasoning_effort": True,
             },
             "modalities": ["text"],
         })
