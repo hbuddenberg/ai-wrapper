@@ -1108,7 +1108,10 @@ def _format_cli_prompt(messages: list, tools: list | None = None) -> str:
         prompt += "[System Instructions]\n" + "\n\n".join(system_parts) + "\n\n"
     if tools:
         prompt += _format_tools_section(tools)
-    prompt += "\n".join(turn_parts)
+    if turn_parts:
+        prompt += "[Conversation History]\nYou are the Assistant continuing this multi-turn conversation. Respond directly to the user's latest message as the Assistant, taking into account all previous context.\n\n"
+        prompt += "\n".join(turn_parts)
+        prompt += "\n\n[Assistant]:"
     return prompt.strip()
 
 

@@ -104,6 +104,15 @@ services:
       - /run/user/1000/podman/podman.sock:/run/podman/podman.sock
       - ${MODELS_HOST_DIR:-./data/models}:/models:ro,z
       - ./data/api_keys.txt:/app/api_keys.txt:z
+      # CLI-backed proxy models (Antigravity agy & Claude Code claude)
+      - ${HOME:-/var/home/hbuddenberg}/.local/bin/agy:/usr/local/bin/agy:ro
+      - ${HOME:-/var/home/hbuddenberg}/.local/bin/claude:/usr/local/bin/claude:ro
+      - /var/home/hbuddenberg/.local/share/claude:/var/home/hbuddenberg/.local/share/claude:ro
+      - ${HOME:-/var/home/hbuddenberg}/.gemini/antigravity-cli:/root/.gemini/antigravity-cli
+      - ${HOME:-/var/home/hbuddenberg}/.claude:/root/.claude
+      - ${HOME:-/var/home/hbuddenberg}/.claude.json:/root/.claude.json
+      # Workspace mount for CLI proxy context (read-only)
+      - ${HOME:-/var/home/hbuddenberg}/developments:/workspace:ro
     networks:
       - ai-isolated-net
 

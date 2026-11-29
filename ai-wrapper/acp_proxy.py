@@ -165,12 +165,23 @@ async def _terminate(proc: asyncio.subprocess.Process) -> None:
             pass
 
 
+def _resolve_workdir() -> tuple[str, bool]:
+    """Return (dir_path, is_temporary). Prefers /workspace if mounted, else temporary dir."""
+    workspace = os.getenv("WORKSPACE_DIR", "/workspace")
+    if os.path.isdir(workspace):
+        return workspace, False
+    dev = "/var/home/hbuddenberg/developments"
+    if os.path.isdir(dev):
+        return dev, False
+    return tempfile.mkdtemp(prefix="acp-proxy-"), True
+
+
 async def run_turn(entry: dict, model_id: str, prompt: str, *, effort: str | None = None,
                    timeout_s: float = 300.0,
                    on_text: Callable[[str], Awaitable[None]] | None = None) -> tuple[str, list[dict]]:
     """Run one prompt in a fresh ACP session and return (text, intercepted_tool_calls)."""
     argv, env, meta, setup = build_launch(entry, model_id, effort)
-    workdir = tempfile.mkdtemp(prefix="acp-proxy-")
+    workdir, is_temp_workdir = _resolve_workdir()
     proc = await asyncio.create_subprocess_exec(
         *argv, cwd=workdir, env=env, limit=2**24,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -281,7 +292,8 @@ async def run_turn(entry: dict, model_id: str, prompt: str, *, effort: str | Non
         reader_task.cancel()
         stderr_task.cancel()
         await _terminate(proc)
-        shutil.rmtree(workdir, ignore_errors=True)
+        if is_temp_workdir:
+            shutil.rmtree(workdir, ignore_errors=True)
         if stats["rejected"] or stats["refused"]:
             log.info("ACP %s turn: rejected=%d refused=%d", entry["provider"], stats["rejected"], stats["refused"])
     return "".join(chunks).strip(), intercepted_calls
