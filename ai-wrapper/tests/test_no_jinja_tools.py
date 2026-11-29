@@ -76,3 +76,15 @@ def test_no_jinja_model_reports_no_tools_and_strips_tools_on_chat(monkeypatch, t
     assert "tools" not in captured_json
     assert "tool_choice" not in captured_json
     assert "parallel_tool_calls" not in captured_json
+
+
+def test_normalize_messages_maps_developer_role_to_system():
+    msgs = [
+        {"role": "developer", "content": "Follow rules strictly."},
+        {"role": "user", "content": "Hi"},
+    ]
+    out = main._normalize_messages(msgs)
+    assert out[0]["role"] == "system"
+    assert out[0]["content"] == "Follow rules strictly."
+    cli_prompt = main._format_cli_prompt(msgs)
+    assert cli_prompt.startswith("[System Instructions]\nFollow rules strictly.\n\n")

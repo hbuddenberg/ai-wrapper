@@ -942,8 +942,11 @@ def _normalize_messages(messages: list) -> list:
         if not isinstance(msg, dict):
             normalized.append(msg)
             continue
-        role = msg.get("role")
-        content = msg.get("content")
+        item = dict(msg)
+        if item.get("role") == "developer":
+            item["role"] = "system"
+        role = item.get("role")
+        content = item.get("content")
         if (
             normalized
             and isinstance(normalized[-1], dict)
@@ -956,9 +959,9 @@ def _normalize_messages(messages: list) -> list:
             elif isinstance(prev_content, list) and isinstance(content, list):
                 normalized[-1]["content"] = prev_content + content
             else:
-                normalized.append(dict(msg))
+                normalized.append(item)
         else:
-            normalized.append(dict(msg))
+            normalized.append(item)
     return normalized
 
 
@@ -987,7 +990,7 @@ def _format_cli_prompt(messages: list) -> str:
             continue
         role = str(msg.get("role", "user")).lower()
         text = _extract_message_text(msg.get("content"))
-        if role == "system":
+        if role in ("system", "developer"):
             if text:
                 system_parts.append(text)
         elif role == "user":
