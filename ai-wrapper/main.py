@@ -1446,15 +1446,8 @@ async def chat_completions(request: Request):
     if "messages" in body:
         msgs = body["messages"]
         roles = [m.get("role") for m in msgs if isinstance(m, dict)]
-        sys_msgs = [m.get("content") for m in msgs if isinstance(m, dict) and m.get("role") in ("system", "developer")]
-        sys_sample = (sys_msgs[0][:300] if sys_msgs and isinstance(sys_msgs[0], str) else "")
-        log.info("Incoming chat request: model=%s msgs=%d roles=%s sys_sample=%r tools_count=%d",
-                 alias, len(msgs), roles, sys_sample, len(body.get("tools") or []))
-        try:
-            with open("/tmp/last_chatbox_request.json", "w") as f:
-                json.dump(body, f, indent=2, ensure_ascii=False)
-        except Exception:
-            pass
+        log.info("Incoming chat request: model=%s msgs=%d roles=%s tools_count=%d",
+                 alias, len(msgs), roles, len(body.get("tools") or []))
         body["messages"] = _normalize_messages(body["messages"])
     has_tools = bool(model_args.get("supports_tools", "--no-jinja" not in model_args.get("extra", [])))
     if not has_tools:
