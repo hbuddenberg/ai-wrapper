@@ -185,6 +185,9 @@ def scan_cli_registry() -> dict[str, dict]:
         for model_id, mdata in models.items():
             ctx_len = int(mdata.get("context_length", 128000)) if isinstance(mdata, dict) else 128000
             max_out = int(mdata.get("max_output_tokens", 8192)) if isinstance(mdata, dict) else 8192
+            sup_reason = bool(mdata.get("supports_reasoning", True)) if isinstance(mdata, dict) else True
+            sup_effort = bool(mdata.get("supports_reasoning_effort", True)) if isinstance(mdata, dict) else True
+            sup_tools = bool(mdata.get("supports_tools", True)) if isinstance(mdata, dict) else True
             parsed[model_id] = {
                 "provider": provider_name,
                 "binary": binary,
@@ -193,6 +196,9 @@ def scan_cli_registry() -> dict[str, dict]:
                 "timeout_s": timeout_s,
                 "context_length": ctx_len,
                 "max_output_tokens": max_out,
+                "supports_reasoning": sup_reason,
+                "supports_reasoning_effort": sup_effort,
+                "supports_tools": sup_tools,
             }
     _cli_registry = parsed
     _cli_registry_mtime = mtime
@@ -826,6 +832,9 @@ async def list_models(request: Request):
     for model_id, centry in scan_cli_registry().items():
         ctx_len = centry["context_length"]
         max_out = centry.get("max_output_tokens", 8192)
+        sup_reason = centry.get("supports_reasoning", True)
+        sup_effort = centry.get("supports_reasoning_effort", True)
+        sup_tools = centry.get("supports_tools", True)
         items.append({
             "id": model_id,
             "name": model_id,
@@ -836,16 +845,16 @@ async def list_models(request: Request):
             "max_output_tokens": max_out,
             "limit": {"context": ctx_len, "output": max_out},
             "supports_vision": False,
-            "supports_tools": True,
-            "supports_function_calling": True,
-            "supports_reasoning": True,
-            "supports_reasoning_effort": True,
+            "supports_tools": sup_tools,
+            "supports_function_calling": sup_tools,
+            "supports_reasoning": sup_reason,
+            "supports_reasoning_effort": sup_effort,
             "capabilities": {
                 "vision": False,
-                "tools": True,
-                "function_calling": True,
-                "reasoning": True,
-                "reasoning_effort": True,
+                "tools": sup_tools,
+                "function_calling": sup_tools,
+                "reasoning": sup_reason,
+                "reasoning_effort": sup_effort,
             },
             "modalities": ["text"],
         })

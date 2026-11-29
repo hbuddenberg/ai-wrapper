@@ -273,3 +273,16 @@ def test_build_cli_command_passes_effort_for_agy_and_claude(monkeypatch):
     assert main._extract_cli_effort({"reasoning": {"effort": "max"}}) == "max"
     assert main._extract_cli_effort({"reasoning_effort": "minimal"}) == "low"
     assert main._extract_cli_effort({"reasoning_effort": "invalid"}) is None
+
+
+def test_cli_providers_per_model_capability_overrides(monkeypatch, tmp_path):
+    cfg = tmp_path / "cli_providers.toml"
+    cfg.write_text(
+        '[providers.agy]\nbinary = "agy"\n[providers.agy.models]\n'
+        '"m-custom" = { context_length = 32000, supports_reasoning = false, supports_reasoning_effort = false, supports_tools = false }\n'
+    )
+    monkeypatch.setattr(main, "CLI_PROVIDERS_FILE", cfg)
+    reg = main.scan_cli_registry()
+    assert reg["m-custom"]["supports_reasoning"] is False
+    assert reg["m-custom"]["supports_reasoning_effort"] is False
+    assert reg["m-custom"]["supports_tools"] is False
