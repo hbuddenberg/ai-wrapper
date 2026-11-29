@@ -28,6 +28,7 @@ def test_no_jinja_model_reports_no_tools_and_strips_tools_on_chat(monkeypatch, t
         '[model]\nalias = "mn-violet"\nengine = "llama-cuda"\nfile = "model.gguf"\n'
         '[args]\nextra = ["--no-jinja", "--chat-template", "mistral-v3-tekken"]\n'
     )
+    (m_dir / "model.gguf").write_bytes(b"gguf")
     monkeypatch.setattr(main, "MODELS_DIR", models_dir)
 
     client = TestClient(main.app)
@@ -88,3 +89,15 @@ def test_normalize_messages_maps_developer_role_to_system():
     assert out[0]["content"] == "Follow rules strictly."
     cli_prompt = main._format_cli_prompt(msgs)
     assert cli_prompt.startswith("[System Instructions]\nFollow rules strictly.\n\n")
+
+
+def test_scan_registry_excludes_missing_gguf_file(monkeypatch, tmp_path):
+    models_dir = tmp_path / "models"
+    ghost_dir = models_dir / "ghost-model"
+    ghost_dir.mkdir(parents=True)
+    (ghost_dir / "config.toml").write_text(
+        '[model]\nalias = "ghost-model"\nengine = "llama-cuda"\nfile = "missing.gguf"\n'
+    )
+    monkeypatch.setattr(main, "MODELS_DIR", models_dir)
+    reg = main.scan_registry()
+    assert "ghost-model" not in reg

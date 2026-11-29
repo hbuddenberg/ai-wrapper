@@ -347,6 +347,11 @@ def scan_registry() -> dict[str, dict]:
                           cfg_path, file_val)
                 continue
 
+            if not (cfg_path.parent / file_val).is_file():
+                log.warning("Config %s: model.file %r not found on disk — excluded",
+                            cfg_path, file_val)
+                continue
+
             args = cfg.get("args", {})
             if not _validate_args(args, cfg_path):
                 continue

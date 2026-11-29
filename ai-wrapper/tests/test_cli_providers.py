@@ -62,6 +62,7 @@ def test_v1_models_includes_cli_and_gguf_models(monkeypatch, tmp_path):
     (gemma_dir / "config.toml").write_text(
         '[model]\nalias = "gemma-test"\nengine = "llama-cuda"\nfile = "gemma.gguf"\n'
     )
+    (gemma_dir / "gemma.gguf").write_bytes(b"gguf")
     monkeypatch.setattr(main, "MODELS_DIR", models_dir)
 
     client = TestClient(main.app)
