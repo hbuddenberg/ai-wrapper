@@ -244,3 +244,23 @@ def test_build_cli_env_sets_is_sandbox_for_claude():
     assert claude_env.get("IS_SANDBOX") == "1"
     agy_env = main._build_cli_env({"provider": "agy"})
     assert "IS_SANDBOX" not in agy_env or agy_env.get("IS_SANDBOX") == main.os.environ.get("IS_SANDBOX")
+
+
+def test_build_cli_command_passes_effort_for_agy_and_claude(monkeypatch):
+    """reasoning_effort / reasoning.effort forwards --effort <level> to agy and claude."""
+    monkeypatch.setattr(main, "_resolve_cli_binary", lambda cfg: f"/usr/local/bin/{cfg['provider']}")
+
+    agy_cfg = {"provider": "agy", "binary": "agy", "fallback_binary": "agy"}
+    cmd_agy, _ = main._build_cli_command(agy_cfg, "gemini-4-hydrogen-high", "hi", effort="high")
+    assert "--effort" in cmd_agy
+    assert cmd_agy[cmd_agy.index("--effort") + 1] == "high"
+
+    claude_cfg = {"provider": "claude", "binary": "claude", "fallback_binary": "claude"}
+    cmd_claude, _ = main._build_cli_command(claude_cfg, "claude-3-7-sonnet", "hi", effort="xhigh")
+    assert "--effort" in cmd_claude
+    assert cmd_claude[cmd_claude.index("--effort") + 1] == "xhigh"
+
+    assert main._extract_cli_effort({"reasoning_effort": "medium"}) == "medium"
+    assert main._extract_cli_effort({"reasoning": {"effort": "max"}}) == "max"
+    assert main._extract_cli_effort({"reasoning_effort": "minimal"}) == "low"
+    assert main._extract_cli_effort({"reasoning_effort": "invalid"}) is None

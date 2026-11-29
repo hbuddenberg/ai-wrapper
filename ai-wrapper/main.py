@@ -1004,11 +1004,37 @@ def _format_cli_prompt(messages: list) -> str:
     return prompt.strip()
 
 
-def _build_cli_command(entry: dict, model_id: str, prompt: str) -> tuple[list[str], bytes | None]:
+_CLI_EFFORT_LEVELS = {"low", "medium", "high", "xhigh", "max"}
+
+
+def _extract_cli_effort(body: dict) -> str | None:
+    """Extract and normalize reasoning effort for agy/claude CLIs."""
+    raw = body.get("reasoning_effort")
+    if raw is None and isinstance(body.get("reasoning"), dict):
+        raw = body["reasoning"].get("effort")
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    if val == "minimal":
+        return "low"
+    return val if val in _CLI_EFFORT_LEVELS else None
+
+
+def _normalize_gguf_reasoning(body: dict) -> None:
+    """Promote OpenAI/OpenRouter nested `reasoning.effort` to flat `reasoning_effort`
+    so llama-server receives it when clients use the nested object shape."""
+    if "reasoning_effort" not in body and isinstance(body.get("reasoning"), dict):
+        effort = body["reasoning"].get("effort")
+        if isinstance(effort, str) and effort.strip():
+            body["reasoning_effort"] = effort.strip().lower()
+
+
+def _build_cli_command(entry: dict, model_id: str, prompt: str, effort: str | None = None) -> tuple[list[str], bytes | None]:
     """Build CLI argv and optional stdin bytes (for prompts > CLI_PROMPT_ARG_LIMIT)."""
     bin_path = _resolve_cli_binary(entry)
     provider = entry["provider"]
     use_stdin = len(prompt) > CLI_PROMPT_ARG_LIMIT
+    effort_args = ["--effort", effort] if effort else []
 
     if provider == "agy":
         timeout_s = int(entry.get("timeout_s", CLI_DEFAULT_TIMEOUT_S))
@@ -1016,6 +1042,7 @@ def _build_cli_command(entry: dict, model_id: str, prompt: str) -> tuple[list[st
             cmd = [
                 bin_path, "-p", "--input-format", "text",
                 "--model", model_id,
+                *effort_args,
                 "--dangerously-skip-permissions",
                 "--print-timeout", f"{timeout_s}s",
             ]
@@ -1023,6 +1050,7 @@ def _build_cli_command(entry: dict, model_id: str, prompt: str) -> tuple[list[st
         cmd = [
             bin_path, "-p", prompt,
             "--model", model_id,
+            *effort_args,
             "--dangerously-skip-permissions",
             "--print-timeout", f"{timeout_s}s",
         ]
@@ -1032,12 +1060,14 @@ def _build_cli_command(entry: dict, model_id: str, prompt: str) -> tuple[list[st
         cmd = [
             bin_path, "-p", "--input-format", "text",
             "--model", model_id,
+            *effort_args,
             "--dangerously-skip-permissions",
         ]
         return cmd, prompt.encode("utf-8")
     cmd = [
         bin_path, "-p", prompt,
         "--model", model_id,
+        *effort_args,
         "--dangerously-skip-permissions",
     ]
     return cmd, None
@@ -1051,8 +1081,8 @@ def _build_cli_env(entry: dict) -> dict[str, str]:
     return env
 
 
-async def _run_cli_completion(model_id: str, entry: dict, prompt: str) -> JSONResponse:
-    cmd, stdin_bytes = _build_cli_command(entry, model_id, prompt)
+async def _run_cli_completion(model_id: str, entry: dict, prompt: str, effort: str | None = None) -> JSONResponse:
+    cmd, stdin_bytes = _build_cli_command(entry, model_id, prompt, effort=effort)
     sem = _get_cli_semaphore(entry["provider"], entry.get("max_concurrency", 2))
     timeout_s = float(entry.get("timeout_s", CLI_DEFAULT_TIMEOUT_S)) + 10.0
 
@@ -1098,8 +1128,8 @@ async def _run_cli_completion(model_id: str, entry: dict, prompt: str) -> JSONRe
     })
 
 
-async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, request: Request):
-    cmd, stdin_bytes = _build_cli_command(entry, model_id, prompt)
+async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, request: Request, effort: str | None = None):
+    cmd, stdin_bytes = _build_cli_command(entry, model_id, prompt, effort=effort)
     sem = _get_cli_semaphore(entry["provider"], entry.get("max_concurrency", 2))
     chat_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
@@ -1171,16 +1201,18 @@ async def chat_completions(request: Request):
         cli_registry = scan_cli_registry()
         if alias in cli_registry:
             prompt = _format_cli_prompt(body.get("messages", []))
+            effort = _extract_cli_effort(body)
             if body.get("stream"):
                 return StreamingResponse(
-                    _stream_cli_completion(alias, cli_registry[alias], prompt, request),
+                    _stream_cli_completion(alias, cli_registry[alias], prompt, request, effort=effort),
                     media_type="text/event-stream",
                 )
-            return await _run_cli_completion(alias, cli_registry[alias], prompt)
+            return await _run_cli_completion(alias, cli_registry[alias], prompt, effort=effort)
         available = list(registry) + list(cli_registry)
         raise HTTPException(404, f"Unknown model {alias!r}. Available: {available}")
 
     _inject_default_max_tokens(body, alias, registry[alias])
+    _normalize_gguf_reasoning(body)
     if "messages" in body:
         body["messages"] = _normalize_messages(body["messages"])
     if "--no-jinja" in registry[alias].get("args", {}).get("extra", []):
