@@ -183,6 +183,7 @@ def scan_cli_registry() -> dict[str, dict]:
             continue
         for model_id, mdata in models.items():
             ctx_len = int(mdata.get("context_length", 128000)) if isinstance(mdata, dict) else 128000
+            max_out = int(mdata.get("max_output_tokens", 8192)) if isinstance(mdata, dict) else 8192
             parsed[model_id] = {
                 "provider": provider_name,
                 "binary": binary,
@@ -190,6 +191,7 @@ def scan_cli_registry() -> dict[str, dict]:
                 "max_concurrency": max_conc,
                 "timeout_s": timeout_s,
                 "context_length": ctx_len,
+                "max_output_tokens": max_out,
             }
     _cli_registry = parsed
     _cli_registry_mtime = mtime
@@ -783,13 +785,23 @@ async def list_models(request: Request):
     registry = scan_registry()
     items = []
     for alias, entry in registry.items():
-        has_vision = "mmproj" in entry.get("args", {})
-        has_tools = "--no-jinja" not in entry.get("args", {}).get("extra", [])
+        args = entry.get("args", {})
+        has_vision = "mmproj" in args
+        has_tools = "--no-jinja" not in args.get("extra", [])
+        ctx_len = int(args.get("ctx_size") or 4096)
+        raw_max = args.get("default_max_tokens")
+        max_out = int(raw_max) if raw_max is not None and int(raw_max) > 0 else (
+            DEFAULT_MAX_TOKENS if DEFAULT_MAX_TOKENS > 0 else ctx_len
+        )
         m_item = {
             "id": alias,
             "name": alias,
             "object": "model",
             "owned_by": entry.get("engine", "nuc"),
+            "context_length": ctx_len,
+            "max_tokens": max_out,
+            "max_output_tokens": max_out,
+            "limit": {"context": ctx_len, "output": max_out},
             "supports_vision": has_vision,
             "supports_tools": has_tools,
             "supports_function_calling": has_tools,
@@ -806,12 +818,17 @@ async def list_models(request: Request):
         }
         items.append(m_item)
     for model_id, centry in scan_cli_registry().items():
+        ctx_len = centry["context_length"]
+        max_out = centry.get("max_output_tokens", 8192)
         items.append({
             "id": model_id,
             "name": model_id,
             "object": "model",
             "owned_by": centry["provider"],
-            "context_length": centry["context_length"],
+            "context_length": ctx_len,
+            "max_tokens": max_out,
+            "max_output_tokens": max_out,
+            "limit": {"context": ctx_len, "output": max_out},
             "supports_vision": False,
             "supports_tools": True,
             "supports_function_calling": True,

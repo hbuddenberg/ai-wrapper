@@ -61,6 +61,7 @@ def test_v1_models_includes_cli_and_gguf_models(monkeypatch, tmp_path):
     gemma_dir.mkdir(parents=True)
     (gemma_dir / "config.toml").write_text(
         '[model]\nalias = "gemma-test"\nengine = "llama-cuda"\nfile = "gemma.gguf"\n'
+        '[args]\nctx_size = 65536\ndefault_max_tokens = 4096\n'
     )
     (gemma_dir / "gemma.gguf").write_bytes(b"gguf")
     monkeypatch.setattr(main, "MODELS_DIR", models_dir)
@@ -72,9 +73,16 @@ def test_v1_models_includes_cli_and_gguf_models(monkeypatch, tmp_path):
     by_id = {m["id"]: m for m in data["data"]}
     assert "gemma-test" in by_id
     assert by_id["gemma-test"]["owned_by"] == "llama-cuda"
+    assert by_id["gemma-test"]["context_length"] == 65536
+    assert by_id["gemma-test"]["max_tokens"] == 4096
+    assert by_id["gemma-test"]["max_output_tokens"] == 4096
+    assert by_id["gemma-test"]["limit"] == {"context": 65536, "output": 4096}
     assert "gemini-4-hydrogen-high" in by_id
     assert by_id["gemini-4-hydrogen-high"]["owned_by"] == "agy"
     assert by_id["gemini-4-hydrogen-high"]["context_length"] == 1048576
+    assert by_id["gemini-4-hydrogen-high"]["max_output_tokens"] > 0
+    assert by_id["gemini-4-hydrogen-high"]["limit"]["context"] == 1048576
+    assert by_id["gemini-4-hydrogen-high"]["limit"]["output"] == by_id["gemini-4-hydrogen-high"]["max_output_tokens"]
     assert by_id["gemini-4-hydrogen-high"]["supports_tools"] is True
     assert by_id["gemini-4-hydrogen-high"]["supports_reasoning"] is True
     assert by_id["gemini-4-hydrogen-high"]["supports_reasoning_effort"] is True
