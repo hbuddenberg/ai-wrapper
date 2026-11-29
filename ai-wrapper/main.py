@@ -1437,8 +1437,19 @@ async def chat_completions(request: Request):
     client_set_limit = any(body.get(k) is not None for k in _GENERATION_LIMIT_KEYS)
     _inject_default_max_tokens(body, alias, registry[alias])
     _normalize_gguf_reasoning(body)
-    _apply_local_effort(body, client_set_limit)
+    model_args = registry[alias].get("args", {})
+    if model_args.get("supports_reasoning", True):
+        _apply_local_effort(body, client_set_limit)
+    else:
+        for k in ("reasoning_effort", "effort", "thinking_budget_tokens"):
+            body.pop(k, None)
     if "messages" in body:
+        msgs = body["messages"]
+        roles = [m.get("role") for m in msgs if isinstance(m, dict)]
+        sys_msgs = [m.get("content") for m in msgs if isinstance(m, dict) and m.get("role") in ("system", "developer")]
+        sys_sample = (sys_msgs[0][:300] if sys_msgs and isinstance(sys_msgs[0], str) else "")
+        log.info("Incoming chat request: model=%s msgs=%d roles=%s sys_sample=%r tools_count=%d",
+                 alias, len(msgs), roles, sys_sample, len(body.get("tools") or []))
         body["messages"] = _normalize_messages(body["messages"])
     if "--no-jinja" in registry[alias].get("args", {}).get("extra", []):
         for tool_key in ("tools", "tool_choice", "parallel_tool_calls"):
