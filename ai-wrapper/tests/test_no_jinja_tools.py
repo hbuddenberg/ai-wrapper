@@ -1,0 +1,78 @@
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import main
+
+
+@pytest.fixture(autouse=True)
+def reset_state(monkeypatch, tmp_path):
+    main._registry = {}
+    main._registry_sig = {}
+    main.active_alias = None
+    main._swapping = False
+    main._inflight = 0
+    monkeypatch.setattr(main, "API_KEY", "")
+
+
+def test_no_jinja_model_reports_no_tools_and_strips_tools_on_chat(monkeypatch, tmp_path):
+    models_dir = tmp_path / "models"
+    m_dir = models_dir / "mn-violet"
+    m_dir.mkdir(parents=True)
+    (m_dir / "config.toml").write_text(
+        '[model]\nalias = "mn-violet"\nengine = "llama-cuda"\nfile = "model.gguf"\n'
+        '[args]\nextra = ["--no-jinja", "--chat-template", "mistral-v3-tekken"]\n'
+    )
+    monkeypatch.setattr(main, "MODELS_DIR", models_dir)
+
+    client = TestClient(main.app)
+    models_resp = client.get("/v1/models")
+    assert models_resp.status_code == 200
+    by_id = {m["id"]: m for m in models_resp.json()["data"]}
+    assert by_id["mn-violet"]["supports_tools"] is False
+    assert by_id["mn-violet"]["capabilities"]["tools"] is False
+
+    monkeypatch.setattr(main, "acquire_engine", AsyncMock())
+    monkeypatch.setattr(main, "release_engine", AsyncMock())
+
+    captured_json = {}
+
+    class FakeResp:
+        status_code = 200
+        content = b'{"choices":[{"message":{"role":"assistant","content":"ok"}}]}'
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, json=None):
+            captured_json.update(json or {})
+            return FakeResp()
+
+    with patch.object(main.httpx, "AsyncClient", FakeClient):
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "mn-violet",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "foo"}}],
+                "tool_choice": "auto",
+                "parallel_tool_calls": True,
+            },
+        )
+
+    assert resp.status_code == 200
+    assert "tools" not in captured_json
+    assert "tool_choice" not in captured_json
+    assert "parallel_tool_calls" not in captured_json

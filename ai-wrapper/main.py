@@ -779,20 +779,21 @@ async def list_models(request: Request):
     items = []
     for alias, entry in registry.items():
         has_vision = "mmproj" in entry.get("args", {})
+        has_tools = "--no-jinja" not in entry.get("args", {}).get("extra", [])
         m_item = {
             "id": alias,
             "name": alias,
             "object": "model",
             "owned_by": entry.get("engine", "nuc"),
             "supports_vision": has_vision,
-            "supports_tools": True,
-            "supports_function_calling": True,
+            "supports_tools": has_tools,
+            "supports_function_calling": has_tools,
             "supports_reasoning": True,
             "supports_reasoning_effort": True,
             "capabilities": {
                 "vision": has_vision,
-                "tools": True,
-                "function_calling": True,
+                "tools": has_tools,
+                "function_calling": has_tools,
                 "reasoning": True,
                 "reasoning_effort": True,
             },
@@ -1182,6 +1183,9 @@ async def chat_completions(request: Request):
     _inject_default_max_tokens(body, alias, registry[alias])
     if "messages" in body:
         body["messages"] = _normalize_messages(body["messages"])
+    if "--no-jinja" in registry[alias].get("args", {}).get("extra", []):
+        for tool_key in ("tools", "tool_choice", "parallel_tool_calls"):
+            body.pop(tool_key, None)
 
     # Swap (if needed) and register this request as in-flight, atomically
     await acquire_engine(alias, registry[alias])
