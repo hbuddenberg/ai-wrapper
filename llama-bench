@@ -1,0 +1,90 @@
+#!/bin/bash
+# llama-bench [alias ...] — benchmark de modelos vía MagicDNS (tailnet funnel).
+#   llama-bench                  → los 7 modelos del catálogo + restaura el activo original
+#   llama-bench gemma-4-12b-it-heretic   → solo ese modelo (lo deja activo)
+# Mide: tokens/seg (timings nativo llama.cpp), TTFT, y valida contenido (content O reasoning_content).
+set -uo pipefail
+BASE_URL="https://nuc-ai.emperor-betta.ts.net/v1"
+CSV=~/llama-cpp/bench-results.csv
+LOG=~/llama-cpp/bench-results.log
+PROMPT="Explica en tres párrafos cómo funciona la atención en los transformers."
+MAXTOK=180
+
+log(){ echo "$(date '+%H:%M:%S') $*" | tee -a "$LOG"; }
+
+# modelo activo actual (para restaurar si es bench completo)
+get_active(){
+    curl -s --max-time 5 "$BASE_URL/models" 2>/dev/null | jq -r '.data[0].id // ""'
+}
+find_alias(){  # del id del modelo → alias de carpeta
+    for d in ~/models/*/; do
+        file=$(grep -oP '^file\s*=\s*"\K[^"]+' "$d/config.toml" 2>/dev/null)
+        [ -n "$file" ] && [[ "$1" == *"$file"* ]] && basename "$d" && return
+    done
+}
+
+wait_model(){
+    local timeout=$1 t=0
+    while [ $t -lt $timeout ]; do
+        h=$(curl -s --max-time 5 "http://127.0.0.1:5123/health" 2>/dev/null)
+        echo "$h" | grep -q '"ok"' && return 0
+        sleep 5; t=$((t+5))
+    done
+    return 1
+}
+
+bench_one(){
+    local alias=$1 restore=$2
+    local cfg=~/models/$alias/config.toml
+    [ -f "$cfg" ] || { log "$alias: sin config.toml — skip"; echo "$alias,?,?,SKIP,,,,,no" >> "$CSV"; return; }
+    local eng=$(grep -oP '^engine\s*=\s*"\K[^"]+' "$cfg")
+    local loadto=$(( $(grep -oP '^load_timeout\s*=\s*\K[0-9]+' "$cfg" || echo 120) + 60 ))
+
+    log "--- $alias (engine $eng) ---"
+    ~/llama-cpp/llama-switch --set "$alias" >> "$LOG" 2>&1 || { log "$alias: switch falló"; echo "$alias,$eng,SKIP,,,,,no" >> "$CSV"; return; }
+    wait_model "$loadto" || { log "$alias: no cargó en ${loadto}s"; echo "$alias,$eng,LOAD_FAIL,,,,,no" >> "$CSV"; return; }
+    log "$alias cargado — llamada via tailnet..."
+
+    t0=$(date +%s.%N)
+    resp=$(curl -s --max-time 300 -w "\n%{http_code}" -X POST "$BASE_URL/chat/completions" \
+        -H "Content-Type: application/json" -d \
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}],\"max_tokens\":$MAXTOK,\"temperature\":0.3,\"stream\":false}" 2>/dev/null)
+    t1=$(date +%s.%N)
+    local wall=$(python3 -c "print(round($t1 - $t0, 1))")
+
+    local http=$(echo "$resp" | tail -1)
+    local json=$(echo "$resp" | sed '$d')
+
+    local tp=$(echo "$json" | jq -r '.timings.prompt_n // .usage.prompt_tokens // 0' 2>/dev/null)
+    local tg=$(echo "$json" | jq -r '.timings.predicted_n // .usage.completion_tokens // 0' 2>/dev/null)
+    local tps=$(echo "$json" | jq -r '.timings.predicted_per_second // 0' 2>/dev/null)
+    local ttft=$(echo "$json" | jq -r '.timings.prompt_ms // 0' 2>/dev/null)
+    local clen=$(echo "$json" | jq -r '(.choices[0].message.content // "") + (.choices[0].message.reasoning_content // "") | length' 2>/dev/null)
+    local ok="no"; [ "${clen:-0}" -gt 20 ] && ok="yes"
+
+    echo "$alias,$eng,$http,$tp,$tg,$tps,$ttft,$ok" >> "$CSV"
+    log "RESULT $alias: http=$http wall=${wall}s prompt=$tp gen=$tg tps=$tps ttft=${ttft}ms ok=$ok"
+}
+
+ALL=(rocinante-x-12b-v1 gemma-4-12b-it-heretic qwen3-vl-2b ornith-1.0-9b-heretic-mtp qwen3.6-14b-a3b-fablevibes ternary-bonsai-2-27b ternary-bonsai-2-27b-heretic)
+MODELS=("${@:-${ALL[@]}}")
+
+log "=== llama-bench start ($(date +%F) — targets: ${MODELS[*]}) ==="
+echo "alias,engine,http,tok_prompt,tok_gen,tokens_por_seg,ttft_ms,ok" > "$CSV"
+
+if [ $# -eq 0 ]; then
+    active_id=$(get_active)
+    prev_alias=$(find_alias "$active_id")
+    [ -z "$prev_alias" ] && prev_alias="rocinante-x-12b-v1"
+    log "activo actual: $prev_alias (se restaurará al final)"
+fi
+
+for m in "${MODELS[@]}"; do bench_one "$m" yes; done
+
+if [ $# -eq 0 ]; then
+    log "--- restaurando $prev_alias ---"
+    ~/llama-cpp/llama-switch --set "$prev_alias" >> "$LOG" 2>&1 && wait_model 180 && log "restaurado OK"
+fi
+log "=== llama-bench end ==="
+echo "--- RESULTADOS ---"
+column -t -s',' "$CSV"

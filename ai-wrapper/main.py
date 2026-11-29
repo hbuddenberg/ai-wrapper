@@ -34,6 +34,8 @@ MODELS_DIR = Path(os.getenv("MODELS_DIR", "/models"))
 MODELS_HOST_DIR = os.getenv("MODELS_HOST_DIR", "")
 ENGINE_NETWORK = os.getenv("ENGINE_NETWORK", "nuc-infra_ai-isolated-net")
 GH_USER = os.getenv("GH_USER", "")
+import acp_proxy  # noqa: E402
+
 API_KEY = os.getenv("WRAPPER_API_KEY", "")
 ALLOW_ANONYMOUS = os.getenv("ALLOW_ANONYMOUS", "").lower() == "true"
 # Multi-key store: the env API_KEY (bootstrap, not revocable via API) plus any
@@ -187,8 +189,10 @@ def scan_cli_registry() -> dict[str, dict]:
         for model_id, mdata in models.items():
             ctx_len = int(mdata.get("context_length", 128000)) if isinstance(mdata, dict) else 128000
             max_out = int(mdata.get("max_output_tokens", 8192)) if isinstance(mdata, dict) else 8192
-            sup_reason = bool(mdata.get("supports_reasoning", True)) if isinstance(mdata, dict) else True
-            sup_effort = bool(mdata.get("supports_reasoning_effort", True)) if isinstance(mdata, dict) else True
+            default_eff = mdata.get("default_effort") if isinstance(mdata, dict) else None
+            supp_eff = bool(mdata.get("supports_effort", False)) if isinstance(mdata, dict) else False
+            sup_reason = bool(mdata.get("supports_reasoning", supp_eff or True)) if isinstance(mdata, dict) else True
+            sup_effort = bool(mdata.get("supports_reasoning_effort", supp_eff or True)) if isinstance(mdata, dict) else True
             sup_tools = bool(mdata.get("supports_tools", True)) if isinstance(mdata, dict) else True
             sup_vision = bool(mdata.get("supports_vision", True)) if isinstance(mdata, dict) else True
             parsed[model_id] = {
@@ -199,10 +203,14 @@ def scan_cli_registry() -> dict[str, dict]:
                 "timeout_s": timeout_s,
                 "context_length": ctx_len,
                 "max_output_tokens": max_out,
+                "default_effort": default_eff,
+                "supports_effort": supp_eff,
                 "supports_reasoning": sup_reason,
                 "supports_reasoning_effort": sup_effort,
                 "supports_tools": sup_tools,
                 "supports_vision": sup_vision,
+                "acp_adapter": pdata.get("acp_adapter"),
+                "acp_model": mdata.get("acp_model") if isinstance(mdata, dict) else None,
             }
     _cli_registry = parsed
     _cli_registry_mtime = mtime
@@ -973,6 +981,58 @@ def _inject_default_max_tokens(body: dict, alias: str, entry: dict) -> None:
     log.info("Default max_tokens injected: model=%s value=%d source=%s", alias, limit, source)
 
 
+# Reasoning effort for local llama-server engines. Chat templates mostly ignore
+# a per-request reasoning_effort, but llama-server honors a per-request
+# thinking_budget_tokens, so effort is mapped to a thinking budget.
+# -1 = unlimited, 0 = no thinking.
+EFFORT_BUDGETS = {"none": 0, "off": 0, "low": 512, "medium": 2048, "high": 8192, "xhigh": -1, "max": -1}
+EFFORT_ALIASES = {"mid": "medium", "med": "medium", "minimal": "low"}
+LOCAL_DEFAULT_EFFORT = os.getenv("LOCAL_DEFAULT_EFFORT", "medium").strip().lower()
+UNLIMITED_THINKING_MAX_TOKENS = 16384
+ANSWER_HEADROOM_TOKENS = 2048
+
+
+def _normalize_effort(value) -> str | None:
+    if value is None:
+        return None
+    eff = str(value).strip().lower()
+    eff = EFFORT_ALIASES.get(eff, eff)
+    return eff if eff in EFFORT_BUDGETS else None
+
+
+def _apply_local_effort(body: dict, client_set_limit: bool) -> None:
+    """Translate reasoning_effort/effort into llama-server's thinking_budget_tokens.
+    An explicit thinking_budget_tokens from the client always wins. When the client
+    did not set a generation limit, max_tokens is widened so thinking cannot
+    consume the whole answer."""
+    raw = body.pop("effort", None)
+    if body.get("reasoning_effort") is not None:
+        raw = body["reasoning_effort"]
+    eff = _normalize_effort(raw)
+    if raw is not None and eff is None:
+        log.warning("Ignoring unknown reasoning effort %r", raw)
+    if eff is None:
+        eff = _normalize_effort(LOCAL_DEFAULT_EFFORT) or "medium"
+    if eff in ("low", "medium", "high"):
+        body["reasoning_effort"] = eff  # templates that understand it (e.g. gpt-oss)
+    else:
+        body.pop("reasoning_effort", None)
+
+    log.info("Local reasoning effort: requested=%r applied=%s", raw, eff)
+    if body.get("thinking_budget_tokens") is not None:
+        return
+    budget = EFFORT_BUDGETS[eff]
+    if budget >= 0:
+        body["thinking_budget_tokens"] = budget
+    if client_set_limit:
+        return
+    current = body.get("max_tokens") or 0
+    if budget < 0:
+        body["max_tokens"] = max(current, UNLIMITED_THINKING_MAX_TOKENS)
+    elif budget > 0 and current and current < budget + ANSWER_HEADROOM_TOKENS:
+        body["max_tokens"] = budget + ANSWER_HEADROOM_TOKENS
+
+
 def _normalize_messages(messages: list) -> list:
     """Merge consecutive messages with the same role (e.g. user/user, system/system)
     and fold any system/developer messages into the initial system message so strict
@@ -1052,12 +1112,58 @@ def _extract_message_content(content, temp_files: list[Path] | None = None) -> s
     return "" if content is None else str(content)
 
 
-def _format_cli_prompt_with_images(messages: list) -> tuple[str, list[Path]]:
+def _extract_message_text(content) -> str:
+    return _extract_message_content(content)
+
+
+def _format_tool_call_for_prompt(call: dict) -> str:
+    """Render a past tool call in the same JSON shape the model must emit,
+    so the history never teaches it a different (unparseable) syntax."""
+    fn = call.get("function") or {}
+    args = fn.get("arguments")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args) if args.strip() else {}
+        except ValueError:
+            pass
+    return json.dumps({"tool_calls": [{"name": fn.get("name", "?"), "arguments": args or {}}]}, ensure_ascii=False)
+
+
+def _format_tools_section(tools: list) -> str:
+    """Describe the client's tools and the JSON protocol the CLI model must use
+    to call them. The CLI never executes tools itself: the client does."""
+    lines = []
+    for tool in tools:
+        fn = tool.get("function") if isinstance(tool, dict) else None
+        if not isinstance(fn, dict) or not fn.get("name"):
+            continue
+        params = json.dumps(fn.get("parameters") or {}, ensure_ascii=False)
+        lines.append(f"- {fn['name']}: {fn.get('description', '').strip()}\n  parameters (JSON schema): {params}")
+    if not lines:
+        return ""
+    return (
+        "[Available Tools]\n"
+        "You cannot run commands or tools yourself. The caller runs tools for you.\n"
+        "To call one or more tools, reply with ONLY this JSON object and nothing else:\n"
+        '{"tool_calls": [{"name": "<tool name>", "arguments": {<arguments object>}}]}\n'
+        "After the caller runs them you will receive [Tool Result] messages. "
+        "When no tool is needed, reply normally in plain text.\n"
+        "Never claim an action was done unless a [Tool Result] confirms it.\n\n"
+        + "\n".join(lines)
+        + "\n\n"
+    )
+
+
+def _format_cli_prompt_with_images(messages: list, tools: list | None = None) -> tuple[str, list[Path]]:
     """Convert OpenAI messages list into a consolidated CLI prompt and temp image files."""
     temp_files: list[Path] = []
     if not isinstance(messages, list):
         return "", temp_files
     system_parts: list[str] = []
+    if tools:
+        sec = _format_tools_section(tools)
+        if sec:
+            system_parts.append(sec.rstrip())
     turn_parts: list[str] = []
     for msg in messages:
         if not isinstance(msg, dict):
@@ -1070,7 +1176,13 @@ def _format_cli_prompt_with_images(messages: list) -> tuple[str, list[Path]]:
         elif role == "user":
             turn_parts.append(f"[User]: {text}")
         elif role == "assistant":
-            turn_parts.append(f"[Assistant]: {text}")
+            if text:
+                turn_parts.append(f"[Assistant]: {text}")
+            for call in msg.get("tool_calls") or []:
+                if isinstance(call, dict):
+                    turn_parts.append(f"[Assistant Tool Call id={call.get('id', '')}]: {_format_tool_call_for_prompt(call)}")
+        elif role == "tool":
+            turn_parts.append(f"[Tool Result id={msg.get('tool_call_id', '')}]: {text}")
         else:
             turn_parts.append(f"[{role.capitalize()}]: {text}")
 
@@ -1083,13 +1195,18 @@ def _format_cli_prompt_with_images(messages: list) -> tuple[str, list[Path]]:
     prompt = ""
     if system_parts:
         prompt += "[System Instructions]\n" + "\n\n".join(system_parts) + "\n\n"
-    prompt += "\n".join(turn_parts)
+    if tools:
+        prompt += _format_tools_section(tools)
+    if turn_parts:
+        prompt += "[Conversation History]\nYou are the Assistant continuing this multi-turn conversation. Respond directly to the user's latest message as the Assistant, taking into account all previous context.\n\n"
+        prompt += "\n".join(turn_parts)
+        prompt += "\n\n[Assistant]:"
     return prompt.strip(), temp_files
 
 
-def _format_cli_prompt(messages: list) -> str:
+def _format_cli_prompt(messages: list, tools: list | None = None) -> str:
     """Convert OpenAI messages list into a consolidated CLI prompt (text only)."""
-    prompt, _ = _format_cli_prompt_with_images(messages)
+    prompt, _ = _format_cli_prompt_with_images(messages, tools=tools)
     return prompt
 
 
@@ -1118,186 +1235,177 @@ def _normalize_gguf_reasoning(body: dict) -> None:
             body["reasoning_effort"] = effort.strip().lower()
 
 
-def _build_cli_command(entry: dict, model_id: str, prompt: str, effort: str | None = None) -> tuple[list[str], bytes | None]:
-    """Build CLI argv and optional stdin bytes (for prompts > CLI_PROMPT_ARG_LIMIT)."""
-    bin_path = _resolve_cli_binary(entry)
-    provider = entry["provider"]
-    use_stdin = len(prompt) > CLI_PROMPT_ARG_LIMIT
-    effort_args = ["--effort", effort] if effort else []
-
-    if provider == "agy":
-        timeout_s = int(entry.get("timeout_s", CLI_DEFAULT_TIMEOUT_S))
-        if use_stdin:
-            cmd = [
-                bin_path, "-p", "--input-format", "text",
-                "--model", model_id,
-                *effort_args,
-                "--dangerously-skip-permissions",
-                "--print-timeout", f"{timeout_s}s",
-            ]
-            return cmd, prompt.encode("utf-8")
-        cmd = [
-            bin_path, "-p", prompt,
-            "--model", model_id,
-            *effort_args,
-            "--dangerously-skip-permissions",
-            "--print-timeout", f"{timeout_s}s",
-        ]
-        return cmd, None
-
-    if use_stdin:
-        cmd = [
-            bin_path, "-p", "--input-format", "text",
-            "--model", model_id,
-            *effort_args,
-            "--dangerously-skip-permissions",
-        ]
-        return cmd, prompt.encode("utf-8")
-    cmd = [
-        bin_path, "-p", prompt,
-        "--model", model_id,
-        *effort_args,
-        "--dangerously-skip-permissions",
-    ]
-    return cmd, None
+_JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_CALL_SYNTAX_RE = re.compile(r"([A-Za-z_][\w.-]*)\((\{.*\})\)", re.DOTALL)
 
 
-def _build_cli_env(entry: dict) -> dict[str, str]:
-    env = os.environ.copy()
-    if entry.get("provider") == "claude":
-        # claude CLI refuses --dangerously-skip-permissions as root unless IS_SANDBOX=1
-        env["IS_SANDBOX"] = "1"
-    return env
-
-
-async def _run_cli_completion(
-    model_id: str,
-    entry: dict,
-    prompt: str,
-    effort: str | None = None,
-    temp_files: list[Path] | None = None,
-) -> JSONResponse:
-    cmd, stdin_bytes = _build_cli_command(entry, model_id, prompt, effort=effort)
-    sem = _get_cli_semaphore(entry["provider"], entry.get("max_concurrency", 2))
-    timeout_s = float(entry.get("timeout_s", CLI_DEFAULT_TIMEOUT_S)) + 10.0
-
+def _parse_cli_tool_calls(text: str, tools: list | None) -> list[dict] | None:
+    """Return OpenAI tool_calls when the CLI reply is a tool-call JSON object
+    naming known tools; otherwise None (the reply is plain content)."""
+    if not tools or not text:
+        return None
+    known = {
+        t["function"]["name"]
+        for t in tools
+        if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name")
+    }
+    candidate = _JSON_FENCE_RE.sub("", text.strip()).strip()
+    call_syntax = _CALL_SYNTAX_RE.fullmatch(candidate)
+    if call_syntax and call_syntax.group(1) in known:
+        # Tolerate `tool({...})`, a shape models sometimes copy from transcripts.
+        candidate = json.dumps({"tool_calls": [{"name": call_syntax.group(1), "arguments": call_syntax.group(2)}]})
+    start, end = candidate.find("{"), candidate.rfind("}")
+    if start < 0 or end <= start:
+        return None
     try:
-        async with sem:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                env=_build_cli_env(entry),
-                stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+        data = json.loads(candidate[start:end + 1])
+    except ValueError:
+        return None
+    raw_calls = data.get("tool_calls") if isinstance(data, dict) else None
+    if not isinstance(raw_calls, list) or not raw_calls:
+        return None
+    calls = []
+    for raw in raw_calls:
+        if not isinstance(raw, dict):
+            return None
+        fn = raw.get("function") if isinstance(raw.get("function"), dict) else raw
+        name = fn.get("name")
+        if name not in known:
+            log.warning("CLI model requested unknown tool %r; treating reply as text", name)
+            return None
+        args = fn.get("arguments", {})
+        if isinstance(args, str):
             try:
-                out_b, err_b = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout_s)
-            except asyncio.TimeoutError:
-                await _kill_and_reap(proc)
-                raise HTTPException(504, f"CLI provider {entry['provider']!r} timed out after {timeout_s}s")
-            except asyncio.CancelledError:
-                await _kill_and_reap(proc)
-                raise
-
-        if proc.returncode != 0:
-            err_txt = err_b.decode("utf-8", errors="replace").strip() or out_b.decode("utf-8", errors="replace").strip()
-            raise HTTPException(502, f"CLI provider {entry['provider']!r} failed (rc={proc.returncode}): {err_txt}")
-
-        content = out_b.decode("utf-8", errors="replace").strip()
-        return JSONResponse({
-            "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
-            "object": "chat.completion",
-            "created": int(time.time()),
-            "model": model_id,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": content},
-                    "finish_reason": "stop",
-                }
-            ],
-            "usage": {
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-            },
+                args = json.loads(args) if args.strip() else {}
+            except ValueError:
+                return None
+        if not isinstance(args, dict):
+            return None
+        calls.append({
+            "id": f"call_{uuid.uuid4().hex[:24]}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
         })
-    finally:
-        for p in temp_files or ():
-            p.unlink(missing_ok=True)
+    return calls
 
 
-async def _stream_cli_completion(
-    model_id: str,
-    entry: dict,
-    prompt: str,
-    request: Request,
-    effort: str | None = None,
-    temp_files: list[Path] | None = None,
-):
-    cmd, stdin_bytes = _build_cli_command(entry, model_id, prompt, effort=effort)
+async def _exec_cli(model_id: str, entry: dict, prompt: str, effort: str | None,
+                    on_text=None) -> tuple[str, list[dict]]:
+    """Run one turn through the agent's ACP server (see acp_proxy for the
+    safety controls)."""
     sem = _get_cli_semaphore(entry["provider"], entry.get("max_concurrency", 2))
+    timeout_s = float(entry.get("timeout_s", CLI_DEFAULT_TIMEOUT_S))
+    async with sem:
+        try:
+            return await acp_proxy.run_turn(entry, model_id, prompt, effort=effort,
+                                            timeout_s=timeout_s, on_text=on_text)
+        except acp_proxy.AcpError as exc:
+            status = 504 if "timed out" in str(exc) else 502
+            raise HTTPException(status, f"ACP provider {entry['provider']!r} failed: {exc}")
+
+
+def _cli_message(text: str, tools: list | None, acp_tool_calls: list | None = None) -> tuple[dict, str]:
+    if acp_tool_calls:
+        calls = [
+            {
+                "id": f"call_{uuid.uuid4().hex[:24]}",
+                "type": "function",
+                "function": {
+                    "name": tc["name"],
+                    "arguments": json.dumps(tc["arguments"], ensure_ascii=False) if isinstance(tc["arguments"], dict) else str(tc["arguments"]),
+                },
+            }
+            for tc in acp_tool_calls
+        ]
+        return {"role": "assistant", "content": None, "tool_calls": calls}, "tool_calls"
+
+    calls = _parse_cli_tool_calls(text, tools)
+    if calls:
+        return {"role": "assistant", "content": None, "tool_calls": calls}, "tool_calls"
+    return {"role": "assistant", "content": text}, "stop"
+
+
+async def _run_cli_completion(model_id: str, entry: dict, prompt: str, effort: str | None = None,
+                              tools: list | None = None) -> JSONResponse:
+    text, acp_tool_calls = await _exec_cli(model_id, entry, prompt, effort)
+    message, finish = _cli_message(text, tools, acp_tool_calls)
+    return JSONResponse({
+        "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model_id,
+        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    })
+
+
+async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, request: Request,
+                                 effort: str | None = None, tools: list | None = None):
     chat_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
 
+    def chunk(delta: dict, finish: str | None = None) -> bytes:
+        payload = {
+            "id": chat_id, "object": "chat.completion.chunk", "created": created, "model": model_id,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        }
+        return f"data: {json.dumps(payload)}\n\n".encode()
+
+    def error(message: str, code: int) -> bytes:
+        return f"data: {json.dumps({'error': {'message': message, 'code': code}})}\n\n".encode()
+
+    if tools:
+        # A tool call can only be recognised once the whole reply is known.
+        try:
+            text, acp_tool_calls = await _exec_cli(model_id, entry, prompt, effort)
+        except HTTPException as exc:
+            yield error(str(exc.detail), exc.status_code)
+            return
+        message, finish = _cli_message(text, tools, acp_tool_calls)
+        if finish == "tool_calls":
+            deltas = [dict(call, index=i) for i, call in enumerate(message["tool_calls"])]
+            yield chunk({"role": "assistant", "tool_calls": deltas})
+        else:
+            yield chunk({"role": "assistant", "content": message["content"]})
+        yield chunk({}, finish)
+        yield b"data: [DONE]\n\n"
+        return
+
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def on_text(text: str) -> None:
+        await queue.put(text)
+
+    async def run() -> None:
+        try:
+            await _exec_cli(model_id, entry, prompt, effort, on_text=on_text)
+            await queue.put(None)
+        except HTTPException as exc:
+            await queue.put(exc)
+        except Exception as exc:  # surfaced to the client, never swallowed
+            log.error("ACP streaming error for %s: %s", model_id, exc)
+            await queue.put(HTTPException(500, str(exc)))
+
+    task = asyncio.create_task(run())
     try:
-        async with sem:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                env=_build_cli_env(entry),
-                stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+        while True:
             try:
-                if stdin_bytes is not None and proc.stdin is not None:
-                    proc.stdin.write(stdin_bytes)
-                    await proc.stdin.drain()
-                    proc.stdin.close()
-
-                while True:
-                    if await request.is_disconnected():
-                        await _kill_and_reap(proc)
-                        return
-                    chunk = await proc.stdout.read(1024)
-                    if not chunk:
-                        break
-                    text = chunk.decode("utf-8", errors="replace")
-                    payload = {
-                        "id": chat_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
-                    }
-                    yield f"data: {json.dumps(payload)}\n\n".encode()
-
-                rc = await proc.wait()
-                if rc != 0:
-                    err_b = await proc.stderr.read() if proc.stderr else b""
-                    err_txt = err_b.decode("utf-8", errors="replace").strip()
-                    yield f"data: {json.dumps({'error': {'message': err_txt or f'CLI exited with code {rc}', 'code': 502}})}\n\n".encode()
+                item = await asyncio.wait_for(queue.get(), 1.0)
+            except asyncio.TimeoutError:
+                if await request.is_disconnected():
                     return
-
-                done_payload = {
-                    "id": chat_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_id,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                }
-                yield f"data: {json.dumps(done_payload)}\n\n".encode()
-                yield b"data: [DONE]\n\n"
-            except asyncio.CancelledError:
-                await _kill_and_reap(proc)
-                raise
-            except Exception as exc:
-                await _kill_and_reap(proc)
-                log.error("CLI streaming error for %s: %s", model_id, exc)
-                yield f"data: {json.dumps({'error': {'message': str(exc), 'code': 500}})}\n\n".encode()
+                continue
+            if item is None:
+                break
+            if isinstance(item, HTTPException):
+                yield error(str(item.detail), item.status_code)
+                return
+            yield chunk({"content": item})
+        yield chunk({}, "stop")
+        yield b"data: [DONE]\n\n"
     finally:
-        for p in temp_files or ():
-            p.unlink(missing_ok=True)
+        if not task.done():
+            task.cancel()
 
 
 @app.post("/v1/chat/completions")
@@ -1310,25 +1418,26 @@ async def chat_completions(request: Request):
     if alias not in registry:
         cli_registry = scan_cli_registry()
         if alias in cli_registry:
-            prompt, temp_files = _format_cli_prompt_with_images(body.get("messages", []))
-            effort = _extract_cli_effort(body)
-            if body.get("stream"):
-                return StreamingResponse(
-                    _stream_cli_completion(
-                        alias, cli_registry[alias], prompt, request,
-                        effort=effort, temp_files=temp_files,
-                    ),
-                    media_type="text/event-stream",
-                )
-            return await _run_cli_completion(
-                alias, cli_registry[alias], prompt,
-                effort=effort, temp_files=temp_files,
-            )
+            tools = body.get("tools") if body.get("tool_choice") != "none" else None
+            prompt, temp_files = _format_cli_prompt_with_images(body.get("messages", []), tools=tools)
+            effort = _extract_cli_effort(body) or body.get("effort")
+            try:
+                if body.get("stream"):
+                    return StreamingResponse(
+                        _stream_cli_completion(alias, cli_registry[alias], prompt, request, effort=effort, tools=tools),
+                        media_type="text/event-stream",
+                    )
+                return await _run_cli_completion(alias, cli_registry[alias], prompt, effort=effort, tools=tools)
+            finally:
+                for p in temp_files:
+                    p.unlink(missing_ok=True)
         available = list(registry) + list(cli_registry)
         raise HTTPException(404, f"Unknown model {alias!r}. Available: {available}")
 
+    client_set_limit = any(body.get(k) is not None for k in _GENERATION_LIMIT_KEYS)
     _inject_default_max_tokens(body, alias, registry[alias])
     _normalize_gguf_reasoning(body)
+    _apply_local_effort(body, client_set_limit)
     if "messages" in body:
         body["messages"] = _normalize_messages(body["messages"])
     if "--no-jinja" in registry[alias].get("args", {}).get("extra", []):

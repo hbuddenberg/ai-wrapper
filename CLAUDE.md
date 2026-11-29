@@ -7,15 +7,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Workspace for a distributed AI appliance targeting a headless uCore host
 (Fedora CoreOS + Podman CDI) with an i3 8th Gen, 16GB RAM and an RTX 3060
  12GB eGPU (Compute Capability 8.6, Thunderbolt 3). It is **one git
-repository** (`github.com/hbuddenberg/llama-cpp`) with five top-level
+repository** (`github.com/hbuddenberg/ai-wrapper`, renamed from
+`llama-cpp`; the ghcr image package keeps the legacy
+`llama-cpp/ai-wrapper` path because the `ai-wrapper` package name is
+taken by the archived standalone repo) with five top-level
 components, each built and published by its own path-filtered GitHub
 Action (no nested `.git`, no per-subdir remote):
 
-- `ai-wrapper/` — FastAPI "VRAM Director": the single OpenAI-compatible endpoint (port 5128 on the host, published via Tailscale Funnel HTTPS).
+- `ai-wrapper/` — FastAPI "VRAM Director": the single OpenAI-compatible endpoint (host port 5128, published on the tailnet and to the public internet via Tailscale Funnel at `https://nuc-ai.emperor-betta.ts.net/v1`).
 - `nuc-infra/` — orchestration only (podman-compose, configs, scripts). Cloned onto the host.
 - `llama-atomic/` — CUDA build pipeline for the speculative-decoding llama.cpp fork.
 - `llama-tom/` — CUDA build pipeline for the TurboQuant 3-bit KV-cache llama.cpp fork.
 - `llama-cuda/` — CUDA build pipeline for upstream `ggerganov/llama.cpp` (general-purpose engine).
+- `llama-bonsai/` — CUDA build pipeline for the PrismML llama.cpp fork (ternary g128 / Bonsai GGUF packings; builds branch `prism`).
 
 Everything lives in this single repo — no nested `.git`, no per-subdir
 remote. The `*/.github/workflows/deploy.yml` files inside each subdir are
@@ -24,7 +28,8 @@ vestigial; the active CI is the path-filtered set at `.github/workflows/`.
 ## Architecture
 
 Request flow: client (LibreChat / Hermes on nuc-ai / any OpenAI client) →
-`https://<tailnet-hostname>/v1` (or local `http://localhost:5128/v1`) → active engine container (`llama-engine`, port 8080).
+`https://nuc-ai.emperor-betta.ts.net/v1` (or local `http://localhost:5128/v1`) →
+active engine container (`llama-engine`, port 8080).
 
 Hard rules:
 - **Port and HTTPS rule (NEVER CHANGE)**:
@@ -59,7 +64,7 @@ cp env.example .env && podman-compose up -d
 ./scripts/fetch-models.sh && ./scripts/tailscale-expose.sh
 ```
 
-CI: four path-filtered workflows in `.github/workflows/` (one per buildable
+CI: five path-filtered workflows in `.github/workflows/` (one per buildable
 component — `deploy-ai-wrapper.yml`, `deploy-llama-atomic.yml`,
 `deploy-llama-tom.yml`, `deploy-llama-cuda.yml`) each push
 `ghcr.io/<owner>/<component>:latest` on push to main when the matching path

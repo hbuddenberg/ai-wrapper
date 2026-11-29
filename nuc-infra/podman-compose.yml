@@ -111,6 +111,8 @@ services:
       - ${HOME:-/var/home/hbuddenberg}/.gemini/antigravity-cli:/root/.gemini/antigravity-cli
       - ${HOME:-/var/home/hbuddenberg}/.claude:/root/.claude
       - ${HOME:-/var/home/hbuddenberg}/.claude.json:/root/.claude.json
+      # Workspace mount for CLI proxy context (read-only)
+      - ${HOME:-/var/home/hbuddenberg}/developments:/workspace:ro
     networks:
       - ai-isolated-net
 
