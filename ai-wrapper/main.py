@@ -1450,8 +1450,14 @@ async def chat_completions(request: Request):
         sys_sample = (sys_msgs[0][:300] if sys_msgs and isinstance(sys_msgs[0], str) else "")
         log.info("Incoming chat request: model=%s msgs=%d roles=%s sys_sample=%r tools_count=%d",
                  alias, len(msgs), roles, sys_sample, len(body.get("tools") or []))
+        try:
+            with open("/tmp/last_chatbox_request.json", "w") as f:
+                json.dump(body, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
         body["messages"] = _normalize_messages(body["messages"])
-    if "--no-jinja" in registry[alias].get("args", {}).get("extra", []):
+    has_tools = bool(model_args.get("supports_tools", "--no-jinja" not in model_args.get("extra", [])))
+    if not has_tools:
         for tool_key in ("tools", "tool_choice", "parallel_tool_calls"):
             body.pop(tool_key, None)
 
