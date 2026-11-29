@@ -937,9 +937,10 @@ def _inject_default_max_tokens(body: dict, alias: str, entry: dict) -> None:
 
 
 def _normalize_messages(messages: list) -> list:
-    """Merge consecutive messages with the same role (e.g. user/user) so strict
-    Jinja chat templates (like Rocinante, Command-R, Llama-3) don't throw
-    'conversation roles must alternate user/assistant' exceptions."""
+    """Merge consecutive messages with the same role (e.g. user/user, system/system)
+    and fold any system/developer messages into the initial system message so strict
+    Jinja chat templates (like Mistral/Violet-Lotus, Rocinante, Llama-3) never
+    drop system instructions or throw alternation exceptions."""
     if not isinstance(messages, list) or not messages:
         return messages
     normalized = []
@@ -952,11 +953,16 @@ def _normalize_messages(messages: list) -> list:
             item["role"] = "system"
         role = item.get("role")
         content = item.get("content")
+        if role == "system" and normalized and isinstance(normalized[0], dict) and normalized[0].get("role") == "system":
+            prev_sys = normalized[0].get("content")
+            if isinstance(prev_sys, str) and isinstance(content, str):
+                normalized[0]["content"] = f"{prev_sys}\n\n{content}"
+                continue
         if (
             normalized
             and isinstance(normalized[-1], dict)
             and normalized[-1].get("role") == role
-            and role in ("user", "assistant")
+            and role in ("system", "user", "assistant")
         ):
             prev_content = normalized[-1].get("content")
             if isinstance(prev_content, str) and isinstance(content, str):

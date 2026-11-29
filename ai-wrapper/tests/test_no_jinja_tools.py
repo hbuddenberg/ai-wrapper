@@ -91,6 +91,17 @@ def test_normalize_messages_maps_developer_role_to_system():
     assert cli_prompt.startswith("[System Instructions]\nFollow rules strictly.\n\n")
 
 
+def test_normalize_messages_merges_multiple_system_messages():
+    msgs = [
+        {"role": "system", "content": "Rule 1"},
+        {"role": "developer", "content": "Rule 2"},
+        {"role": "user", "content": "Hi"},
+    ]
+    out = main._normalize_messages(msgs)
+    assert len(out) == 2
+    assert out[0] == {"role": "system", "content": "Rule 1\n\nRule 2"}
+
+
 def test_scan_registry_excludes_missing_gguf_file(monkeypatch, tmp_path):
     models_dir = tmp_path / "models"
     ghost_dir = models_dir / "ghost-model"
