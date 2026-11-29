@@ -83,6 +83,8 @@ def test_v1_models_includes_cli_and_gguf_models(monkeypatch, tmp_path):
     assert by_id["gemini-4-hydrogen-high"]["max_output_tokens"] > 0
     assert by_id["gemini-4-hydrogen-high"]["limit"]["context"] == 1048576
     assert by_id["gemini-4-hydrogen-high"]["limit"]["output"] == by_id["gemini-4-hydrogen-high"]["max_output_tokens"]
+    assert by_id["gemini-4-hydrogen-high"]["supports_vision"] is True
+    assert by_id["gemini-4-hydrogen-high"]["modalities"] == ["text", "image"]
     assert by_id["gemini-4-hydrogen-high"]["supports_tools"] is True
     assert by_id["gemini-4-hydrogen-high"]["supports_reasoning"] is True
     assert by_id["gemini-4-hydrogen-high"]["supports_reasoning_effort"] is True
@@ -286,3 +288,27 @@ def test_cli_providers_per_model_capability_overrides(monkeypatch, tmp_path):
     assert reg["m-custom"]["supports_reasoning"] is False
     assert reg["m-custom"]["supports_reasoning_effort"] is False
     assert reg["m-custom"]["supports_tools"] is False
+
+
+def test_format_cli_prompt_with_base64_image_creates_and_cleans_temp_file():
+    import base64
+    png_1x1 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is in this image?"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_1x1}"}},
+            ],
+        }
+    ]
+    prompt, temp_files = main._format_cli_prompt_with_images(messages)
+    try:
+        assert len(temp_files) == 1
+        assert temp_files[0].exists()
+        assert temp_files[0].suffix == ".png"
+        assert str(temp_files[0]) in prompt
+        assert "What is in this image?" in prompt
+    finally:
+        for p in temp_files:
+            p.unlink(missing_ok=True)

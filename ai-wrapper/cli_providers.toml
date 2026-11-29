@@ -14,7 +14,7 @@ timeout_s = 300
 "gemini-3.8-flash-low" = { context_length = 1048576 }
 "claude-sonnet-4-6" = { context_length = 200000 }
 "claude-opus-4-6-thinking" = { context_length = 200000 }
-"gpt-oss-120b-medium" = { context_length = 131072 }
+"gpt-oss-120b-medium" = { context_length = 131072, supports_vision = false }
 
 [providers.claude]
 binary = "/var/home/hbuddenberg/.local/bin/claude"

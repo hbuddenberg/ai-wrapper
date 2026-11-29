@@ -6,6 +6,7 @@ strict VRAM isolation (only one engine runs at a time).
 """
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ import re
 import secrets
 import shutil
 import sys
+import tempfile
 import time
 import tomllib
 import uuid
@@ -188,6 +190,7 @@ def scan_cli_registry() -> dict[str, dict]:
             sup_reason = bool(mdata.get("supports_reasoning", True)) if isinstance(mdata, dict) else True
             sup_effort = bool(mdata.get("supports_reasoning_effort", True)) if isinstance(mdata, dict) else True
             sup_tools = bool(mdata.get("supports_tools", True)) if isinstance(mdata, dict) else True
+            sup_vision = bool(mdata.get("supports_vision", True)) if isinstance(mdata, dict) else True
             parsed[model_id] = {
                 "provider": provider_name,
                 "binary": binary,
@@ -199,6 +202,7 @@ def scan_cli_registry() -> dict[str, dict]:
                 "supports_reasoning": sup_reason,
                 "supports_reasoning_effort": sup_effort,
                 "supports_tools": sup_tools,
+                "supports_vision": sup_vision,
             }
     _cli_registry = parsed
     _cli_registry_mtime = mtime
@@ -835,6 +839,7 @@ async def list_models(request: Request):
         sup_reason = centry.get("supports_reasoning", True)
         sup_effort = centry.get("supports_reasoning_effort", True)
         sup_tools = centry.get("supports_tools", True)
+        has_vision = centry.get("supports_vision", True)
         items.append({
             "id": model_id,
             "name": model_id,
@@ -844,19 +849,19 @@ async def list_models(request: Request):
             "max_tokens": max_out,
             "max_output_tokens": max_out,
             "limit": {"context": ctx_len, "output": max_out},
-            "supports_vision": False,
+            "supports_vision": has_vision,
             "supports_tools": sup_tools,
             "supports_function_calling": sup_tools,
             "supports_reasoning": sup_reason,
             "supports_reasoning_effort": sup_effort,
             "capabilities": {
-                "vision": False,
+                "vision": has_vision,
                 "tools": sup_tools,
                 "function_calling": sup_tools,
                 "reasoning": sup_reason,
                 "reasoning_effort": sup_effort,
             },
-            "modalities": ["text"],
+            "modalities": ["text", "image"] if has_vision else ["text"],
         })
     return {
         "object": "list",
@@ -1008,7 +1013,11 @@ def _normalize_messages(messages: list) -> list:
     return normalized
 
 
-def _extract_message_text(content) -> str:
+_DATA_IMAGE_RE = re.compile(r"^data:image/([a-zA-Z0-9+.-]+);base64,(.+)$", re.DOTALL)
+_SAFE_IMAGE_EXTS = {"png", "jpg", "jpeg", "webp", "gif", "bmp"}
+
+
+def _extract_message_content(content, temp_files: list[Path] | None = None) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -1016,23 +1025,45 @@ def _extract_message_text(content) -> str:
         for item in content:
             if isinstance(item, str):
                 parts.append(item)
-            elif isinstance(item, dict) and item.get("type") == "text":
-                parts.append(str(item.get("text", "")))
+            elif isinstance(item, dict):
+                itype = item.get("type")
+                if itype == "text":
+                    parts.append(str(item.get("text", "")))
+                elif itype == "image_url" and temp_files is not None:
+                    img_obj = item.get("image_url")
+                    url = img_obj.get("url", "") if isinstance(img_obj, dict) else str(img_obj or "")
+                    m = _DATA_IMAGE_RE.match(url.strip())
+                    if m:
+                        fmt = m.group(1).lower().split("+")[0]
+                        ext = "jpg" if fmt == "jpeg" else (fmt if fmt in _SAFE_IMAGE_EXTS else "png")
+                        try:
+                            raw_bytes = base64.b64decode(m.group(2), validate=False)
+                            fd, tmp_path = tempfile.mkstemp(prefix="aiw_img_", suffix=f".{ext}")
+                            with os.fdopen(fd, "wb") as f:
+                                f.write(raw_bytes)
+                            p = Path(tmp_path)
+                            temp_files.append(p)
+                            parts.append(f"[Attached image: {p}]")
+                        except Exception as exc:
+                            log.warning("Failed to decode base64 image for CLI prompt: %s", exc)
+                    elif url.startswith(("http://", "https://")):
+                        parts.append(f"[Attached image URL: {url}]")
         return "\n".join(p for p in parts if p)
     return "" if content is None else str(content)
 
 
-def _format_cli_prompt(messages: list) -> str:
-    """Convert OpenAI messages list into a consolidated CLI prompt."""
+def _format_cli_prompt_with_images(messages: list) -> tuple[str, list[Path]]:
+    """Convert OpenAI messages list into a consolidated CLI prompt and temp image files."""
+    temp_files: list[Path] = []
     if not isinstance(messages, list):
-        return ""
+        return "", temp_files
     system_parts: list[str] = []
     turn_parts: list[str] = []
     for msg in messages:
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role", "user")).lower()
-        text = _extract_message_text(msg.get("content"))
+        text = _extract_message_content(msg.get("content"), temp_files=temp_files)
         if role in ("system", "developer"):
             if text:
                 system_parts.append(text)
@@ -1043,11 +1074,23 @@ def _format_cli_prompt(messages: list) -> str:
         else:
             turn_parts.append(f"[{role.capitalize()}]: {text}")
 
+    if temp_files:
+        system_parts.append(
+            "The user attached image file(s) listed as [Attached image: <path>]. "
+            "Read/inspect those image files before answering."
+        )
+
     prompt = ""
     if system_parts:
         prompt += "[System Instructions]\n" + "\n\n".join(system_parts) + "\n\n"
     prompt += "\n".join(turn_parts)
-    return prompt.strip()
+    return prompt.strip(), temp_files
+
+
+def _format_cli_prompt(messages: list) -> str:
+    """Convert OpenAI messages list into a consolidated CLI prompt (text only)."""
+    prompt, _ = _format_cli_prompt_with_images(messages)
+    return prompt
 
 
 _CLI_EFFORT_LEVELS = {"low", "medium", "high", "xhigh", "max"}
@@ -1127,113 +1170,134 @@ def _build_cli_env(entry: dict) -> dict[str, str]:
     return env
 
 
-async def _run_cli_completion(model_id: str, entry: dict, prompt: str, effort: str | None = None) -> JSONResponse:
+async def _run_cli_completion(
+    model_id: str,
+    entry: dict,
+    prompt: str,
+    effort: str | None = None,
+    temp_files: list[Path] | None = None,
+) -> JSONResponse:
     cmd, stdin_bytes = _build_cli_command(entry, model_id, prompt, effort=effort)
     sem = _get_cli_semaphore(entry["provider"], entry.get("max_concurrency", 2))
     timeout_s = float(entry.get("timeout_s", CLI_DEFAULT_TIMEOUT_S)) + 10.0
 
-    async with sem:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            env=_build_cli_env(entry),
-            stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            out_b, err_b = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout_s)
-        except asyncio.TimeoutError:
-            await _kill_and_reap(proc)
-            raise HTTPException(504, f"CLI provider {entry['provider']!r} timed out after {timeout_s}s")
-        except asyncio.CancelledError:
-            await _kill_and_reap(proc)
-            raise
+    try:
+        async with sem:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                env=_build_cli_env(entry),
+                stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                out_b, err_b = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout_s)
+            except asyncio.TimeoutError:
+                await _kill_and_reap(proc)
+                raise HTTPException(504, f"CLI provider {entry['provider']!r} timed out after {timeout_s}s")
+            except asyncio.CancelledError:
+                await _kill_and_reap(proc)
+                raise
 
-    if proc.returncode != 0:
-        err_txt = err_b.decode("utf-8", errors="replace").strip() or out_b.decode("utf-8", errors="replace").strip()
-        raise HTTPException(502, f"CLI provider {entry['provider']!r} failed (rc={proc.returncode}): {err_txt}")
+        if proc.returncode != 0:
+            err_txt = err_b.decode("utf-8", errors="replace").strip() or out_b.decode("utf-8", errors="replace").strip()
+            raise HTTPException(502, f"CLI provider {entry['provider']!r} failed (rc={proc.returncode}): {err_txt}")
 
-    content = out_b.decode("utf-8", errors="replace").strip()
-    return JSONResponse({
-        "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
-        "object": "chat.completion",
-        "created": int(time.time()),
-        "model": model_id,
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": content},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-        },
-    })
+        content = out_b.decode("utf-8", errors="replace").strip()
+        return JSONResponse({
+            "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": model_id,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+            },
+        })
+    finally:
+        for p in temp_files or ():
+            p.unlink(missing_ok=True)
 
 
-async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, request: Request, effort: str | None = None):
+async def _stream_cli_completion(
+    model_id: str,
+    entry: dict,
+    prompt: str,
+    request: Request,
+    effort: str | None = None,
+    temp_files: list[Path] | None = None,
+):
     cmd, stdin_bytes = _build_cli_command(entry, model_id, prompt, effort=effort)
     sem = _get_cli_semaphore(entry["provider"], entry.get("max_concurrency", 2))
     chat_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
 
-    async with sem:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            env=_build_cli_env(entry),
-            stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            if stdin_bytes is not None and proc.stdin is not None:
-                proc.stdin.write(stdin_bytes)
-                await proc.stdin.drain()
-                proc.stdin.close()
+    try:
+        async with sem:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                env=_build_cli_env(entry),
+                stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                if stdin_bytes is not None and proc.stdin is not None:
+                    proc.stdin.write(stdin_bytes)
+                    await proc.stdin.drain()
+                    proc.stdin.close()
 
-            while True:
-                if await request.is_disconnected():
-                    await _kill_and_reap(proc)
+                while True:
+                    if await request.is_disconnected():
+                        await _kill_and_reap(proc)
+                        return
+                    chunk = await proc.stdout.read(1024)
+                    if not chunk:
+                        break
+                    text = chunk.decode("utf-8", errors="replace")
+                    payload = {
+                        "id": chat_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(payload)}\n\n".encode()
+
+                rc = await proc.wait()
+                if rc != 0:
+                    err_b = await proc.stderr.read() if proc.stderr else b""
+                    err_txt = err_b.decode("utf-8", errors="replace").strip()
+                    yield f"data: {json.dumps({'error': {'message': err_txt or f'CLI exited with code {rc}', 'code': 502}})}\n\n".encode()
                     return
-                chunk = await proc.stdout.read(1024)
-                if not chunk:
-                    break
-                text = chunk.decode("utf-8", errors="replace")
-                payload = {
+
+                done_payload = {
                     "id": chat_id,
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": model_id,
-                    "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                 }
-                yield f"data: {json.dumps(payload)}\n\n".encode()
-
-            rc = await proc.wait()
-            if rc != 0:
-                err_b = await proc.stderr.read() if proc.stderr else b""
-                err_txt = err_b.decode("utf-8", errors="replace").strip()
-                yield f"data: {json.dumps({'error': {'message': err_txt or f'CLI exited with code {rc}', 'code': 502}})}\n\n".encode()
-                return
-
-            done_payload = {
-                "id": chat_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model_id,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-            }
-            yield f"data: {json.dumps(done_payload)}\n\n".encode()
-            yield b"data: [DONE]\n\n"
-        except asyncio.CancelledError:
-            await _kill_and_reap(proc)
-            raise
-        except Exception as exc:
-            await _kill_and_reap(proc)
-            log.error("CLI streaming error for %s: %s", model_id, exc)
-            yield f"data: {json.dumps({'error': {'message': str(exc), 'code': 500}})}\n\n".encode()
+                yield f"data: {json.dumps(done_payload)}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+            except asyncio.CancelledError:
+                await _kill_and_reap(proc)
+                raise
+            except Exception as exc:
+                await _kill_and_reap(proc)
+                log.error("CLI streaming error for %s: %s", model_id, exc)
+                yield f"data: {json.dumps({'error': {'message': str(exc), 'code': 500}})}\n\n".encode()
+    finally:
+        for p in temp_files or ():
+            p.unlink(missing_ok=True)
 
 
 @app.post("/v1/chat/completions")
@@ -1246,14 +1310,20 @@ async def chat_completions(request: Request):
     if alias not in registry:
         cli_registry = scan_cli_registry()
         if alias in cli_registry:
-            prompt = _format_cli_prompt(body.get("messages", []))
+            prompt, temp_files = _format_cli_prompt_with_images(body.get("messages", []))
             effort = _extract_cli_effort(body)
             if body.get("stream"):
                 return StreamingResponse(
-                    _stream_cli_completion(alias, cli_registry[alias], prompt, request, effort=effort),
+                    _stream_cli_completion(
+                        alias, cli_registry[alias], prompt, request,
+                        effort=effort, temp_files=temp_files,
+                    ),
                     media_type="text/event-stream",
                 )
-            return await _run_cli_completion(alias, cli_registry[alias], prompt, effort=effort)
+            return await _run_cli_completion(
+                alias, cli_registry[alias], prompt,
+                effort=effort, temp_files=temp_files,
+            )
         available = list(registry) + list(cli_registry)
         raise HTTPException(404, f"Unknown model {alias!r}. Available: {available}")
 
