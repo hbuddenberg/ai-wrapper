@@ -112,3 +112,28 @@ def test_scan_registry_excludes_missing_gguf_file(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "MODELS_DIR", models_dir)
     reg = main.scan_registry()
     assert "ghost-model" not in reg
+
+
+def test_per_model_capability_flags_and_cli_leak_guard(monkeypatch, tmp_path):
+    models_dir = tmp_path / "models"
+    m_dir = models_dir / "lotus-test"
+    m_dir.mkdir(parents=True)
+    (m_dir / "config.toml").write_text(
+        '[model]\nalias = "lotus-test"\nengine = "llama-cuda"\nfile = "m.gguf"\n'
+        '[args]\nsupports_reasoning = false\nsupports_reasoning_effort = false\nsupports_tools = false\n'
+    )
+    (m_dir / "m.gguf").write_bytes(b"gguf")
+    monkeypatch.setattr(main, "MODELS_DIR", models_dir)
+
+    client = TestClient(main.app)
+    resp = client.get("/v1/models")
+    assert resp.status_code == 200
+    m = [x for x in resp.json()["data"] if x["id"] == "lotus-test"][0]
+    assert m["supports_reasoning"] is False
+    assert m["supports_reasoning_effort"] is False
+    assert m["supports_tools"] is False
+
+    cmd = main.build_engine_command(main.scan_registry()["lotus-test"])
+    assert "--supports_reasoning" not in cmd
+    assert "--supports_reasoning_effort" not in cmd
+    assert "--supports_tools" not in cmd

@@ -124,7 +124,8 @@ DEFAULT_MAX_TOKENS = _parse_default_max_tokens("DEFAULT_MAX_TOKENS", 4096)
 # Fix 2: allowlist for [args] keys
 _ARGS_ALLOWLIST = {"ctx_size", "n_gpu_layers", "flash_attn", "draft_model",
                    "draft_max", "draft_min", "load_timeout", "mmproj", "extra",
-                   "default_max_tokens"}
+                   "default_max_tokens", "supports_reasoning",
+                   "supports_reasoning_effort", "supports_tools"}
 # Regex for extra items: --flag[=value] or bare value
 _EXTRA_FLAG_RE = re.compile(r'^--[A-Za-z0-9][A-Za-z0-9_.:=-]*$')
 _EXTRA_BARE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:=-]*$')
@@ -382,7 +383,10 @@ def scan_registry() -> dict[str, dict]:
     return registry
 
 
-_WRAPPER_ONLY_ARGS = {"load_timeout", "default_max_tokens"}  # accepted in config.toml, never a llama-server flag
+_WRAPPER_ONLY_ARGS = {
+    "load_timeout", "default_max_tokens",
+    "supports_reasoning", "supports_reasoning_effort", "supports_tools",
+}  # accepted in config.toml, never a llama-server flag
 
 
 def build_engine_command(entry: dict) -> list[str]:
@@ -787,7 +791,9 @@ async def list_models(request: Request):
     for alias, entry in registry.items():
         args = entry.get("args", {})
         has_vision = "mmproj" in args
-        has_tools = "--no-jinja" not in args.get("extra", [])
+        has_tools = bool(args.get("supports_tools", "--no-jinja" not in args.get("extra", [])))
+        has_reasoning = bool(args.get("supports_reasoning", True))
+        has_effort = bool(args.get("supports_reasoning_effort", True))
         ctx_len = int(args.get("ctx_size") or 4096)
         raw_max = args.get("default_max_tokens")
         max_out = int(raw_max) if raw_max is not None and int(raw_max) > 0 else (
@@ -805,14 +811,14 @@ async def list_models(request: Request):
             "supports_vision": has_vision,
             "supports_tools": has_tools,
             "supports_function_calling": has_tools,
-            "supports_reasoning": True,
-            "supports_reasoning_effort": True,
+            "supports_reasoning": has_reasoning,
+            "supports_reasoning_effort": has_effort,
             "capabilities": {
                 "vision": has_vision,
                 "tools": has_tools,
                 "function_calling": has_tools,
-                "reasoning": True,
-                "reasoning_effort": True,
+                "reasoning": has_reasoning,
+                "reasoning_effort": has_effort,
             },
             "modalities": ["text", "image"] if has_vision else ["text"],
         }
