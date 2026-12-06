@@ -8,3 +8,4 @@ data/models/
 api-key
 bench-results.log
 libcublas*.so*
+data/api_providers.toml
