@@ -134,6 +134,22 @@ _ARGS_ALLOWLIST = {"ctx_size", "n_gpu_layers", "flash_attn", "draft_model",
 # Regex for extra items: --flag[=value] or bare value
 _EXTRA_FLAG_RE = re.compile(r'^--[A-Za-z0-9][A-Za-z0-9_.:=-]*$')
 _EXTRA_BARE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:=-]*$')
+
+
+def _is_safe_extra_value(item: str) -> bool:
+    """Bare identifier, or a valid JSON literal (kwargs-style flags like --chat-template-kwargs).
+
+    Values are shlex-quoted downstream, so JSON braces/quotes are injection-safe;
+    validation exists to keep accidental garbage out of the engine command line.
+    """
+    if _EXTRA_BARE_RE.match(item):
+        return True
+    try:
+        parsed = json.loads(item)
+    except (ValueError, TypeError):
+        return False
+    # A JSON string literal could smuggle a flag ("--evil") — only structured values allowed.
+    return not isinstance(parsed, str)
 # Regex for valid alias/folder names
 _ALIAS_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
 
@@ -347,15 +363,20 @@ def _validate_args(args: dict, cfg_path: Path | str, schema_flags: set[str] | No
             if not isinstance(item, str):
                 log.error("Config %s: [args].extra items must be strings — excluded", cfg_path)
                 return False
-            if not (_EXTRA_FLAG_RE.match(item) or _EXTRA_BARE_RE.match(item)):
-                log.error("Config %s: [args].extra item %r is not a safe flag/value — excluded",
+            if item.startswith("-"):
+                if not _EXTRA_FLAG_RE.match(item):
+                    log.error("Config %s: [args].extra item %r is not a safe flag — excluded",
+                              cfg_path, item)
+                    return False
+                if schema_flags is not None:
+                    flag_name = item.split("=", 1)[0]
+                    if flag_name not in schema_flags:
+                        log.error("Config %s: flag %r is not supported by engine schema", cfg_path, flag_name)
+                        return False
+            elif not _is_safe_extra_value(item):
+                log.error("Config %s: [args].extra item %r is not a safe value — excluded",
                           cfg_path, item)
                 return False
-            if schema_flags is not None and item.startswith("-"):
-                flag_name = item.split("=", 1)[0]
-                if flag_name not in schema_flags:
-                    log.error("Config %s: flag %r is not supported by engine schema", cfg_path, flag_name)
-                    return False
     draft = args.get("draft_model")
     if draft is not None and ("/" in draft or ".." in draft):
         log.error("Config %s: [args].draft_model %r must be a filename, not a path — excluded",
