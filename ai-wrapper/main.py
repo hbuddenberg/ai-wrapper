@@ -42,6 +42,7 @@ ALLOW_ANONYMOUS = os.getenv("ALLOW_ANONYMOUS", "").lower() == "true"
 # persisted keys in KEYS_FILE (minted via POST /admin/keys, individually revocable).
 KEYS_FILE = Path(os.getenv("KEYS_FILE", "/app/api_keys.txt"))
 CLI_PROVIDERS_FILE = Path(os.getenv("CLI_PROVIDERS_FILE", str(Path(__file__).parent / "cli_providers.toml")))
+API_PROVIDERS_FILE = Path(os.getenv("API_PROVIDERS_FILE", str(Path(__file__).parent / "api_providers.toml")))
 CLI_PROMPT_ARG_LIMIT = 4000
 CLI_DEFAULT_TIMEOUT_S = 300.0
 
@@ -216,6 +217,94 @@ def scan_cli_registry() -> dict[str, dict]:
     _cli_registry_mtime = mtime
     _cli_semaphores.clear()
     return _cli_registry
+
+
+_api_registry: dict[str, dict] = {}
+_api_registry_mtime: float | None = None
+_api_semaphores: dict[str, asyncio.Semaphore] = {}
+
+
+def scan_api_registry() -> dict[str, dict]:
+    """Load API-backed (OpenAI-compatible upstream) models from API_PROVIDERS_FILE with mtime caching."""
+    global _api_registry, _api_registry_mtime
+    try:
+        mtime = API_PROVIDERS_FILE.stat().st_mtime
+    except FileNotFoundError:
+        _api_registry = {}
+        _api_registry_mtime = None
+        return {}
+
+    if _api_registry_mtime == mtime:
+        return _api_registry
+
+    try:
+        with API_PROVIDERS_FILE.open("rb") as f:
+            cfg = tomllib.load(f)
+    except Exception as exc:
+        log.error("Failed to load API providers from %s: %s", API_PROVIDERS_FILE, exc)
+        return _api_registry
+
+    providers = cfg.get("providers", {})
+    parsed: dict[str, dict] = {}
+    ids: dict[str, int] = {}
+    for provider_name, pdata in providers.items():
+        if not isinstance(pdata, dict):
+            continue
+        base_url = str(pdata.get("base_url") or "").rstrip("/")
+        api_key = str(pdata.get("api_key") or "")
+        if not base_url.startswith(("http://", "https://")) or not api_key:
+            log.error("API provider %r: base_url/api_key missing or invalid — excluded", provider_name)
+            continue
+        max_conc = max(1, int(pdata.get("max_concurrency", 2)))
+        timeout_s = float(pdata.get("timeout_s", CLI_DEFAULT_TIMEOUT_S))
+        models = pdata.get("models", {})
+        if not isinstance(models, dict):
+            continue
+        for model_id, mdata in models.items():
+            if not isinstance(mdata, dict):
+                continue
+            # A fully-nested table (e.g. an unquoted dotted id like glm-5.3-flash
+            # written as a bare table header) is a config mistake, not a model.
+            if mdata and all(isinstance(v, dict) for v in mdata.values()):
+                log.error("API provider %s: model id %r looks like a nested table (quote dotted ids) — excluded",
+                          provider_name, model_id)
+                continue
+            if not _ALIAS_RE.match(str(model_id)):
+                log.error("API provider %s: model id %r is not a safe identifier — excluded",
+                          provider_name, model_id)
+                continue
+            ids[model_id] = ids.get(model_id, 0) + 1
+            m = mdata if isinstance(mdata, dict) else {}
+            parsed[model_id] = {
+                "provider": provider_name,
+                "base_url": base_url,
+                "api_key": api_key,
+                "max_concurrency": max_conc,
+                "timeout_s": timeout_s,
+                "context_length": int(m.get("context_length", 200000)),
+                "max_output_tokens": int(m.get("max_output_tokens", 8192)),
+                "supports_reasoning": bool(m.get("supports_reasoning", True)),
+                "supports_reasoning_effort": bool(m.get("supports_reasoning_effort", False)),
+                "supports_tools": bool(m.get("supports_tools", True)),
+                "supports_vision": bool(m.get("supports_vision", False)),
+            }
+    # Exclude ids duplicated across providers (same rule as the GGUF registry)
+    for model_id in [mid for mid, n in ids.items() if n > 1]:
+        log.error("Duplicate API model id %r across providers — ALL excluded", model_id)
+        parsed.pop(model_id, None)
+
+    _api_registry = parsed
+    _api_registry_mtime = mtime
+    _api_semaphores.clear()
+    return _api_registry
+
+
+def _get_api_semaphore(provider: str, max_concurrency: int) -> asyncio.Semaphore:
+    sem = _api_semaphores.get(provider)
+    if sem is None:
+        sem = asyncio.Semaphore(max_concurrency)
+        _api_semaphores[provider] = sem
+    return sem
 
 
 def _get_cli_semaphore(provider: str, max_concurrency: int) -> asyncio.Semaphore:
@@ -871,6 +960,36 @@ async def list_models(request: Request):
             },
             "modalities": ["text", "image"] if has_vision else ["text"],
         })
+    for model_id, aentry in scan_api_registry().items():
+        ctx_len = aentry["context_length"]
+        max_out = aentry.get("max_output_tokens", 8192)
+        sup_reason = aentry.get("supports_reasoning", True)
+        sup_effort = aentry.get("supports_reasoning_effort", False)
+        sup_tools = aentry.get("supports_tools", True)
+        has_vision = aentry.get("supports_vision", False)
+        items.append({
+            "id": model_id,
+            "name": model_id,
+            "object": "model",
+            "owned_by": aentry["provider"],
+            "context_length": ctx_len,
+            "max_tokens": max_out,
+            "max_output_tokens": max_out,
+            "limit": {"context": ctx_len, "output": max_out},
+            "supports_vision": has_vision,
+            "supports_tools": sup_tools,
+            "supports_function_calling": sup_tools,
+            "supports_reasoning": sup_reason,
+            "supports_reasoning_effort": sup_effort,
+            "capabilities": {
+                "vision": has_vision,
+                "tools": sup_tools,
+                "function_calling": sup_tools,
+                "reasoning": sup_reason,
+                "reasoning_effort": sup_effort,
+            },
+            "modalities": ["text", "image"] if has_vision else ["text"],
+        })
     return {
         "object": "list",
         "data": items,
@@ -1408,6 +1527,54 @@ async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, reques
             task.cancel()
 
 
+async def _stream_api(url: str, headers: dict, body: dict, request: Request, entry: dict):
+    sem = _get_api_semaphore(entry["provider"], entry["max_concurrency"])
+    try:
+        async with sem:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(entry["timeout_s"])) as client:
+                async with client.stream("POST", url, json=body, headers=headers) as r:
+                    if r.status_code != 200:
+                        raw = (await r.aread())[:4096].decode(errors="replace")
+                        try:
+                            err_payload = json.loads(raw)
+                        except Exception:
+                            err_payload = {"error": {"message": raw, "code": r.status_code}}
+                        yield f"data: {json.dumps(err_payload)}\n\n".encode()
+                        return
+                    async for chunk in r.aiter_bytes():
+                        if await request.is_disconnected():
+                            break
+                        yield chunk
+    except httpx.HTTPError as exc:
+        yield f"data: {json.dumps({'error': {'message': f'Upstream provider error: {exc}', 'code': 502}})}\n\n".encode()
+
+
+async def _run_api_completion(model_id: str, entry: dict, body: dict, request: Request):
+    """Passthrough a chat completion to an API-backed provider (OpenAI-compatible upstream)."""
+    url = entry["base_url"] + "/chat/completions"
+    headers = {"Authorization": f"Bearer {entry['api_key']}"}
+    msgs = body.get("messages")
+    if isinstance(msgs, list):
+        roles = [m.get("role") for m in msgs if isinstance(m, dict)]
+        log.info("Incoming chat request: model=%s msgs=%d roles=%s tools_count=%d",
+                 model_id, len(msgs), roles, len(body.get("tools") or []))
+    if body.get("stream"):
+        return StreamingResponse(
+            _stream_api(url, headers, body, request, entry),
+            media_type="text/event-stream")
+    sem = _get_api_semaphore(entry["provider"], entry["max_concurrency"])
+    async with sem:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(entry["timeout_s"])) as client:
+                r = await client.post(url, json=body, headers=headers)
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, f"Upstream provider error: {exc}")
+    return Response(
+        content=r.content,
+        status_code=r.status_code,
+        media_type="application/json")
+
+
 @app.post("/v1/chat/completions")
 @app.post("/chat/completions")
 async def chat_completions(request: Request):
@@ -1431,7 +1598,10 @@ async def chat_completions(request: Request):
             finally:
                 for p in temp_files:
                     p.unlink(missing_ok=True)
-        available = list(registry) + list(cli_registry)
+        api_registry = scan_api_registry()
+        if alias in api_registry:
+            return await _run_api_completion(alias, api_registry[alias], body, request)
+        available = list(registry) + list(cli_registry) + list(api_registry)
         raise HTTPException(404, f"Unknown model {alias!r}. Available: {available}")
 
     client_set_limit = any(body.get(k) is not None for k in _GENERATION_LIMIT_KEYS)
