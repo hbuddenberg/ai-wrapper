@@ -1,5 +1,6 @@
 """Fake ACP agent: asks permission, tries a client fs read, reports outcomes."""
 import json
+import os
 import sys
 
 
@@ -34,4 +35,4 @@ while True:
         text = f"perm={perm['result']['outcome'].get('optionId')} fs_error={'error' in fs}"
         send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
             "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
-        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": os.environ.get("FAKE_STOP_REASON", "end_turn")}})

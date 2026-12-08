@@ -4,18 +4,22 @@
 # reasoning_effort/effort from the request overrides default_effort.
 
 [providers.agy]
+# agy silently cuts prompts above ~120-160 KB (measured 2026-12-05); keep a safety margin.
+max_prompt_bytes = 100000
+default_context_length = 131072
 binary = "/var/home/hbuddenberg/.local/bin/agy"
 fallback_binary = "agy"
 max_concurrency = 2
 timeout_s = 300
 
+# Google's Antigravity catalog now only offers Gemini 4 Hydrogen (checked with `agy models`,
+# 2026-12-05). Gemini 3.8 Flash, Claude 4.6 and GPT-OSS were retired upstream and made
+# session/set_config_option fail with "Unknown model ID".
 [providers.agy.models]
 "gemini-4-hydrogen" = { context_length = 131072, default_effort = "medium", supports_effort = true, supports_vision = true }
+# Pinned variants: agy does not list them over ACP but accepts them, and `agy models` does.
 "gemini-4-hydrogen-high" = { context_length = 131072, supports_effort = false, supports_vision = true }
 "gemini-4-hydrogen-xhigh" = { context_length = 131072, supports_effort = false, supports_vision = true }
-"claude-sonnet-4-6" = { context_length = 131072, supports_effort = false, supports_vision = true }
-"claude-opus-4-6-thinking" = { context_length = 131072, supports_effort = false, supports_vision = true }
-"gpt-oss-120b-medium" = { context_length = 131072, supports_effort = false, supports_vision = false }
 
 [providers.claude]
 binary = "/var/home/hbuddenberg/.local/bin/claude"

@@ -80,6 +80,11 @@ class AcpError(RuntimeError):
     """The agent failed or broke the protocol."""
 
 
+class AcpRefusal(AcpError):
+    """The model refused the request (stopReason == "refusal"). Its text is a
+    policy notice, not an answer: it must never reach the conversation history."""
+
+
 def _normalize_effort(effort: str | None, allowed: tuple[str, ...]) -> str | None:
     if not effort:
         return None
@@ -166,22 +171,68 @@ async def _terminate(proc: asyncio.subprocess.Process) -> None:
 
 
 def _resolve_workdir() -> tuple[str, bool]:
-    """Return (dir_path, is_temporary). Prefers /workspace if mounted, else temporary dir."""
-    workspace = os.getenv("WORKSPACE_DIR", "/workspace")
-    if os.path.isdir(workspace):
-        return workspace, False
-    dev = "/var/home/hbuddenberg/developments"
-    if os.path.isdir(dev):
-        return dev, False
-    return tempfile.mkdtemp(prefix="acp-proxy-"), True
+    """Return (dir, is_temporary). Always an empty throwaway directory unless
+    ACP_WORKDIR is set explicitly: the agents auto-load AGENTS.md / CLAUDE.md
+    from their working directory, which leaks unrelated project instructions
+    into every conversation (measured: agy answered with another project's
+    name to an unrelated chat)."""
+    explicit = os.getenv("ACP_WORKDIR", "").strip()
+    if explicit and os.path.isdir(explicit):
+        return explicit, False
+    return tempfile.mkdtemp(prefix=WORKDIR_PREFIX), True
+
+
+WORKDIR_PREFIX = "acp-proxy-"
+
+
+def write_context_files(workdir: str, files: dict[str, str] | None) -> None:
+    """Place context files (older conversation, full system prompt...) in the agent's
+    private working directory. Names are plain file names: no path components."""
+    for name, content in (files or {}).items():
+        if os.path.basename(name) != name or name.startswith("."):
+            raise AcpError(f"invalid context file name {name!r}")
+        path = os.path.join(workdir, name)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+
+
+def sweep_stale_workdirs(max_age_s: float = 1800.0, root: str | None = None) -> int:
+    """Remove ``acp-proxy-*`` directories left behind by a crashed or killed turn."""
+    import time
+    base = root or tempfile.gettempdir()
+    removed = 0
+    now = time.time()
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return 0
+    for name in names:
+        path = os.path.join(base, name)
+        if name.startswith(WORKDIR_PREFIX) and os.path.isdir(path) and not os.path.islink(path):
+            try:
+                if now - os.stat(path).st_mtime > max_age_s:
+                    shutil.rmtree(path, ignore_errors=True)
+                    removed += 1
+            except OSError:
+                continue
+    return removed
 
 
 async def run_turn(entry: dict, model_id: str, prompt: str, *, effort: str | None = None,
                    timeout_s: float = 300.0,
-                   on_text: Callable[[str], Awaitable[None]] | None = None) -> tuple[str, list[dict]]:
-    """Run one prompt in a fresh ACP session and return (text, intercepted_tool_calls)."""
+                   on_text: Callable[[str], Awaitable[None]] | None = None,
+                   files: dict[str, str] | None = None) -> tuple[str, list[dict]]:
+    """Run one prompt in a fresh ACP session and return (text, intercepted_tool_calls).
+    ``files`` are written into the agent's throwaway working directory (removed afterwards)."""
     argv, env, meta, setup = build_launch(entry, model_id, effort)
     workdir, is_temp_workdir = _resolve_workdir()
+    try:
+        write_context_files(workdir, files)
+    except Exception:
+        if is_temp_workdir:
+            shutil.rmtree(workdir, ignore_errors=True)
+        raise
     proc = await asyncio.create_subprocess_exec(
         *argv, cwd=workdir, env=env, limit=2**24,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -278,8 +329,11 @@ async def run_turn(entry: dict, model_id: str, prompt: str, *, effort: str | Non
                           "model": "session/set_model"}[kind]
                 await request(method, {"sessionId": sid, **params})
             result = await request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]})
-            if result.get("stopReason") not in (None, "end_turn"):
-                log.warning("ACP %s stopped with %r", entry["provider"], result.get("stopReason"))
+            reason = result.get("stopReason")
+            if reason == "refusal":
+                raise AcpRefusal(("".join(chunks).strip() or "the model refused the request")[:500])
+            if reason not in (None, "end_turn"):
+                log.warning("ACP %s stopped with %r", entry["provider"], reason)
 
         await asyncio.wait_for(turn(), timeout_s)
     except asyncio.TimeoutError as exc:
@@ -297,3 +351,109 @@ async def run_turn(entry: dict, model_id: str, prompt: str, *, effort: str | Non
         if stats["rejected"] or stats["refused"]:
             log.info("ACP %s turn: rejected=%d refused=%d", entry["provider"], stats["rejected"], stats["refused"])
     return "".join(chunks).strip(), intercepted_calls
+
+
+async def list_models(entry: dict, timeout_s: float = 60.0) -> list[str]:
+    """Ask an ACP agent which models it offers right now (session/new configOptions).
+    Starts the agent but never sends a prompt, so it costs no model usage."""
+    argv, env, meta, _setup = build_launch(entry, "discovery", None)
+    workdir = tempfile.mkdtemp(prefix=WORKDIR_PREFIX)
+    proc = await asyncio.create_subprocess_exec(
+        *argv, cwd=workdir, env=env, limit=2**24,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+
+    async def rpc(msg_id: int, method: str, params: dict) -> dict:
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params}) + "\n").encode())
+        await proc.stdin.drain()
+        while line := await proc.stdout.readline():
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "method" in msg and "id" in msg:  # an agent->client request: always refused
+                proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": msg["id"],
+                                              "error": {"code": -32601, "message": "not supported"}}) + "\n").encode())
+                await proc.stdin.drain()
+                continue
+            if msg.get("id") == msg_id and "method" not in msg:
+                if "error" in msg:
+                    raise AcpError(f"{method} failed: {msg['error'].get('message', msg['error'])}")
+                return msg.get("result") or {}
+        raise AcpError("agent exited")
+
+    async def discover() -> list[str]:
+        await rpc(1, "initialize", {"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": {
+            "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
+        params: dict = {"cwd": workdir, "mcpServers": []}
+        if meta:
+            params["_meta"] = meta
+        session = await rpc(2, "session/new", params)
+        for option in session.get("configOptions") or []:
+            if option.get("id") == "model":
+                return [o["value"] for o in option.get("options") or [] if o.get("value")]
+        return []
+
+    try:
+        return await asyncio.wait_for(discover(), timeout_s)
+    except asyncio.TimeoutError as exc:
+        raise AcpError(f"model discovery timed out after {timeout_s:.0f}s") from exc
+    finally:
+        await _terminate(proc)
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+async def list_agy_cli_models(entry: dict, timeout_s: float = 30.0) -> list[str]:
+    """Model ids printed by `agy models` (first column). It lists variants such as
+    gemini-4-hydrogen-high that ACP accepts but does not advertise."""
+    binary = _resolve(entry.get("binary"), entry.get("fallback_binary"), "agy")
+    env = {k: v for k, v in os.environ.items() if k not in ENV_DENYLIST}
+    workdir = tempfile.mkdtemp(prefix=WORKDIR_PREFIX)
+    proc = await asyncio.create_subprocess_exec(
+        binary, "models", cwd=workdir, env=env, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout_s)
+    except asyncio.TimeoutError as exc:
+        raise AcpError(f"`agy models` timed out after {timeout_s:.0f}s") from exc
+    finally:
+        await _terminate(proc)
+        shutil.rmtree(workdir, ignore_errors=True)
+    ids = []
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        first = line.split("\t")[0].strip()
+        if first and " " not in first and "." not in first[:1] and first[0].isalnum():
+            ids.append(first)
+    return ids
+
+
+async def resolve_claude_alias(entry: dict, alias: str, timeout_s: float = 90.0) -> str | None:
+    """Which concrete model does a Claude alias (opus/sonnet/haiku) resolve to today?
+    One minimal, tool-less call; the CLI reports the model it really used."""
+    import re
+    binary = _resolve(entry.get("binary"), entry.get("fallback_binary"), "claude")
+    env = {k: v for k, v in os.environ.items() if k not in ENV_DENYLIST}
+    env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
+    workdir = tempfile.mkdtemp(prefix=WORKDIR_PREFIX)
+    proc = await asyncio.create_subprocess_exec(
+        binary, "-p", "--input-format", "text", "--model", alias, "--output-format", "json",
+        "--permission-mode", "default", "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
+        cwd=workdir, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(b"Responde solo: ok"), timeout_s)
+    except asyncio.TimeoutError as exc:
+        raise AcpError(f"alias resolution timed out after {timeout_s:.0f}s") from exc
+    finally:
+        await _terminate(proc)
+        shutil.rmtree(workdir, ignore_errors=True)
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(out.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("is_error"):
+        return None
+    pattern = re.compile(rf"claude-{re.escape(alias)}-\d+(?:-\d+)?")
+    found = [k for k in (data.get("modelUsage") or {}) if pattern.fullmatch(k)]
+    return found[0] if len(found) == 1 else None

@@ -35,6 +35,7 @@ MODELS_HOST_DIR = os.getenv("MODELS_HOST_DIR", "")
 ENGINE_NETWORK = os.getenv("ENGINE_NETWORK", "nuc-infra_ai-isolated-net")
 GH_USER = os.getenv("GH_USER", "")
 import acp_proxy  # noqa: E402
+import catalog  # noqa: E402
 
 API_KEY = os.getenv("WRAPPER_API_KEY", "")
 ALLOW_ANONYMOUS = os.getenv("ALLOW_ANONYMOUS", "").lower() == "true"
@@ -168,12 +169,17 @@ _registry_sig: dict[str, float] = {}
 _schema_cache: dict[str, set[str]] = {}
 _cli_registry: dict[str, dict] = {}
 _cli_registry_mtime: float | None = None
+_cli_registry_catalog_version: int = -1
+_catalog_state = catalog.CatalogState()
+_cli_redirects: dict[str, str] = {}
+CATALOG_REFRESH_S = float(os.getenv("CATALOG_REFRESH_HOURS", "6")) * 3600
+MAINTENANCE_INTERVAL_S = float(os.getenv("MAINTENANCE_INTERVAL_S", "600"))
 _cli_semaphores: dict[str, asyncio.Semaphore] = {}
 
 
 def scan_cli_registry() -> dict[str, dict]:
     """Load CLI-backed proxy models from CLI_PROVIDERS_FILE with mtime caching."""
-    global _cli_registry, _cli_registry_mtime
+    global _cli_registry, _cli_registry_mtime, _cli_registry_catalog_version, _cli_redirects
     try:
         mtime = CLI_PROVIDERS_FILE.stat().st_mtime
     except FileNotFoundError:
@@ -181,7 +187,7 @@ def scan_cli_registry() -> dict[str, dict]:
         _cli_registry_mtime = None
         return {}
 
-    if _cli_registry_mtime == mtime:
+    if _cli_registry_mtime == mtime and _cli_registry_catalog_version == _catalog_state.version:
         return _cli_registry
 
     try:
@@ -228,9 +234,13 @@ def scan_cli_registry() -> dict[str, dict]:
                 "supports_vision": sup_vision,
                 "acp_adapter": pdata.get("acp_adapter"),
                 "acp_model": mdata.get("acp_model") if isinstance(mdata, dict) else None,
+                "max_prompt_bytes": int((mdata.get("max_prompt_bytes") if isinstance(mdata, dict) else None)
+                                        or pdata.get("max_prompt_bytes") or 0) or None,
             }
+    parsed, _cli_redirects = catalog.apply(parsed, providers, _catalog_state)
     _cli_registry = parsed
     _cli_registry_mtime = mtime
+    _cli_registry_catalog_version = _catalog_state.version
     _cli_semaphores.clear()
     return _cli_registry
 
@@ -780,6 +790,46 @@ def check_auth(request: Request) -> None:
     raise HTTPException(401, "Invalid or missing API key")
 
 
+def _read_cli_providers() -> dict:
+    try:
+        with CLI_PROVIDERS_FILE.open("rb") as f:
+            return tomllib.load(f).get("providers", {})
+    except Exception as exc:
+        log.error("Cannot read CLI providers from %s: %s", CLI_PROVIDERS_FILE, exc)
+        return {}
+
+
+_refresh_lock = asyncio.Lock()
+
+
+async def refresh_catalog() -> dict:
+    """Ask the agents what they offer now; one refresh at a time."""
+    async with _refresh_lock:
+        result = await catalog.refresh(_read_cli_providers(), _catalog_state,
+                                       list_models=acp_proxy.list_models,
+                                       resolve_alias=acp_proxy.resolve_claude_alias,
+                                       list_extra=acp_proxy.list_agy_cli_models)
+    scan_cli_registry()  # publish immediately
+    return result
+
+
+async def _maintenance_loop() -> None:
+    """Housekeeping: remove leftover agent work dirs and keep the model catalog fresh."""
+    while True:
+        try:
+            removed = acp_proxy.sweep_stale_workdirs()
+            if removed:
+                log.info("Removed %d stale agent work dir(s)", removed)
+            due = _catalog_state.attempted_at is None or time.time() - _catalog_state.attempted_at >= CATALOG_REFRESH_S
+            if due:
+                await refresh_catalog()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("maintenance cycle failed")
+        await asyncio.sleep(MAINTENANCE_INTERVAL_S)
+
+
 # Fix 10: lifespan handler replacing deprecated @app.on_event("startup")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -826,7 +876,9 @@ async def lifespan(app: FastAPI):
         else:
             log.warning("DEFAULT_MODEL %r not in registry: %s", DEFAULT_MODEL, list(registry))
 
+    maintenance = asyncio.create_task(_maintenance_loop())
     yield
+    maintenance.cancel()
 
     # Deterministic shutdown cleanup, independent of task-cancellation races
     try:
@@ -1015,6 +1067,7 @@ async def list_models(request: Request):
         "object": "list",
         "data": items,
         "models": items,
+        "catalog": _catalog_state.snapshot(),
     }
 
 
@@ -1054,6 +1107,13 @@ def require_admin(request: Request) -> None:
     token = auth[7:] if auth.startswith("Bearer ") else ""
     if not API_KEY or token != API_KEY:
         raise HTTPException(403, "Admin privileges required (bootstrap key)")
+
+
+@app.post("/admin/catalog/refresh")
+async def admin_refresh_catalog(request: Request):
+    check_auth(request)
+    changes = await refresh_catalog()
+    return {**changes, "catalog": _catalog_state.snapshot()}
 
 
 @app.post("/admin/keys")
@@ -1294,16 +1354,54 @@ def _format_tools_section(tools: list) -> str:
     )
 
 
-def _format_cli_prompt_with_images(messages: list, tools: list | None = None) -> tuple[str, list[Path]]:
-    """Convert OpenAI messages list into a consolidated CLI prompt and temp image files."""
+MIN_HISTORY_BYTES = 20_000
+NOTE_RESERVE_BYTES = 700  # room for the "earlier messages are in a file" notes
+SPILL_MAX_BYTES = 8_000_000
+HISTORY_FILE = "conversation_history.md"
+SYSTEM_FILE = "system_instructions_full.md"
+LATEST_FILE = "latest_message_full.md"
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _shorten_middle(text: str, max_bytes: int, marker: str) -> str:
+    """Keep the head and tail of ``text`` within ``max_bytes`` (UTF-8), joined by ``marker``."""
+    if _utf8_len(text) <= max_bytes:
+        return text
+    room = max(0, max_bytes - _utf8_len(marker))
+    head_b = int(room * 0.6)
+    tail_b = room - head_b
+    raw = text.encode("utf-8")
+    head = raw[:head_b].decode("utf-8", errors="ignore")
+    tail = raw[len(raw) - tail_b:].decode("utf-8", errors="ignore") if tail_b else ""
+    return head + marker + tail
+
+
+def _cap_spill(text: str) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= SPILL_MAX_BYTES:
+        return text
+    return "[... older content beyond the storage limit was dropped ...]\n" + \
+        raw[len(raw) - SPILL_MAX_BYTES:].decode("utf-8", errors="ignore")
+
+
+def _build_cli_prompt(messages: list, tools: list | None = None,
+                      max_bytes: int | None = None) -> tuple[str, list[Path], dict[str, str]]:
+    """Flatten OpenAI messages into one prompt for an agent CLI.
+
+    Returns (prompt, temp_image_files, files). With ``max_bytes`` the prompt is fitted to
+    that budget, and nothing is thrown away: the OLDEST turns (and an oversized system
+    prompt or latest message) are written in full to ``files``, which the caller places in
+    the agent's private working directory, and the prompt points at them. Some agents
+    (agy) silently cut an oversized prompt at its END, which would lose exactly the latest
+    messages and the question itself."""
     temp_files: list[Path] = []
+    files: dict[str, str] = {}
     if not isinstance(messages, list):
-        return "", temp_files
+        return "", temp_files, files
     system_parts: list[str] = []
-    if tools:
-        sec = _format_tools_section(tools)
-        if sec:
-            system_parts.append(sec.rstrip())
     turn_parts: list[str] = []
     for msg in messages:
         if not isinstance(msg, dict):
@@ -1332,16 +1430,66 @@ def _format_cli_prompt_with_images(messages: list, tools: list | None = None) ->
             "Read/inspect those image files before answering."
         )
 
+    system_text = "\n\n".join(system_parts)
+    tools_text = _format_tools_section(tools) if tools else ""  # once: it was duplicated before
+    history_header = ("[Conversation History]\nYou are the Assistant continuing this multi-turn conversation. "
+                      "Respond directly to the user's latest message as the Assistant, taking into account "
+                      "all previous context.\n\n")
+    tail = "\n\n[Assistant]:"
+    history_note = ""
+
+    if max_bytes and turn_parts:
+        fixed_cap = max(0, max_bytes - MIN_HISTORY_BYTES - NOTE_RESERVE_BYTES - _utf8_len(tools_text)
+                        - _utf8_len(history_header) - _utf8_len(tail))
+        if system_text and _utf8_len("[System Instructions]\n" + system_text + "\n\n") > fixed_cap:
+            log.warning("CLI prompt: system instructions shortened to fit %d bytes (full text saved to a file)", max_bytes)
+            files[SYSTEM_FILE] = system_text
+            marker = (f"\n[... the middle of these instructions was shortened to fit the model's input limit. "
+                      f"The COMPLETE instructions are in the file ./{SYSTEM_FILE} in your working directory: "
+                      f"read it before answering. ...]\n")
+            system_text = _shorten_middle(system_text, max(0, fixed_cap - 24), marker)
+        head_len = (_utf8_len("[System Instructions]\n" + system_text + "\n\n") if system_text else 0) + _utf8_len(tools_text)
+        budget = max_bytes - head_len - _utf8_len(history_header) - _utf8_len(tail) - NOTE_RESERVE_BYTES
+        kept: list[str] = []
+        used = 0
+        for part in reversed(turn_parts):
+            size = _utf8_len(part) + 1
+            if used + size > budget and kept:
+                break
+            kept.append(part)
+            used += size
+        kept.reverse()
+        if used > budget:  # the newest turn alone is too big
+            files[LATEST_FILE] = kept[-1]
+            marker = (f"\n[... shortened to fit the model's input limit; the COMPLETE message is in the file "
+                      f"./{LATEST_FILE} in your working directory ...]\n")
+            kept[-1] = _shorten_middle(kept[-1], max(1000, budget - 1), marker)
+        omitted = len(turn_parts) - len(kept)
+        if omitted:
+            log.warning("CLI prompt: %d oldest of %d turns moved to a file to fit %d bytes", omitted, len(turn_parts), max_bytes)
+            files[HISTORY_FILE] = _cap_spill(
+                "# Earlier part of this conversation (oldest first)\n\n" + "\n".join(turn_parts[:omitted]) + "\n")
+            history_note = (f"[{omitted} earlier messages of this conversation are NOT shown below. They are saved, "
+                            f"in order and in full, in the file ./{HISTORY_FILE} in your working directory. "
+                            f"If the user's request may depend on earlier details, read that file before answering.]\n")
+        turn_parts = kept
+
     prompt = ""
-    if system_parts:
-        prompt += "[System Instructions]\n" + "\n\n".join(system_parts) + "\n\n"
-    if tools:
-        prompt += _format_tools_section(tools)
+    if system_text:
+        prompt += "[System Instructions]\n" + system_text + "\n\n"
+    prompt += tools_text
     if turn_parts:
-        prompt += "[Conversation History]\nYou are the Assistant continuing this multi-turn conversation. Respond directly to the user's latest message as the Assistant, taking into account all previous context.\n\n"
+        prompt += history_header + history_note
         prompt += "\n".join(turn_parts)
-        prompt += "\n\n[Assistant]:"
-    return prompt.strip(), temp_files
+        prompt += tail
+    return prompt.strip(), temp_files, files
+
+
+def _format_cli_prompt_with_images(messages: list, tools: list | None = None,
+                                   max_bytes: int | None = None) -> tuple[str, list[Path]]:
+    """Prompt and temp image files (spill files, if any, are dropped: use _build_cli_prompt)."""
+    prompt, temp_files, _ = _build_cli_prompt(messages, tools, max_bytes)
+    return prompt, temp_files
 
 
 def _format_cli_prompt(messages: list, tools: list | None = None) -> str:
@@ -1430,7 +1578,7 @@ def _parse_cli_tool_calls(text: str, tools: list | None) -> list[dict] | None:
 
 
 async def _exec_cli(model_id: str, entry: dict, prompt: str, effort: str | None,
-                    on_text=None) -> tuple[str, list[dict]]:
+                    on_text=None, files: dict[str, str] | None = None) -> tuple[str, list[dict]]:
     """Run one turn through the agent's ACP server (see acp_proxy for the
     safety controls)."""
     sem = _get_cli_semaphore(entry["provider"], entry.get("max_concurrency", 2))
@@ -1438,7 +1586,9 @@ async def _exec_cli(model_id: str, entry: dict, prompt: str, effort: str | None,
     async with sem:
         try:
             return await acp_proxy.run_turn(entry, model_id, prompt, effort=effort,
-                                            timeout_s=timeout_s, on_text=on_text)
+                                            timeout_s=timeout_s, on_text=on_text, files=files)
+        except acp_proxy.AcpRefusal as exc:
+            raise HTTPException(422, f"ACP provider {entry['provider']!r} refused the request: {exc}")
         except acp_proxy.AcpError as exc:
             status = 504 if "timed out" in str(exc) else 502
             raise HTTPException(status, f"ACP provider {entry['provider']!r} failed: {exc}")
@@ -1466,8 +1616,8 @@ def _cli_message(text: str, tools: list | None, acp_tool_calls: list | None = No
 
 
 async def _run_cli_completion(model_id: str, entry: dict, prompt: str, effort: str | None = None,
-                              tools: list | None = None) -> JSONResponse:
-    text, acp_tool_calls = await _exec_cli(model_id, entry, prompt, effort)
+                              tools: list | None = None, files: dict[str, str] | None = None) -> JSONResponse:
+    text, acp_tool_calls = await _exec_cli(model_id, entry, prompt, effort, files=files)
     message, finish = _cli_message(text, tools, acp_tool_calls)
     return JSONResponse({
         "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
@@ -1480,7 +1630,8 @@ async def _run_cli_completion(model_id: str, entry: dict, prompt: str, effort: s
 
 
 async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, request: Request,
-                                 effort: str | None = None, tools: list | None = None):
+                                 effort: str | None = None, tools: list | None = None,
+                                 files: dict[str, str] | None = None):
     chat_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
 
@@ -1497,7 +1648,7 @@ async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, reques
     if tools:
         # A tool call can only be recognised once the whole reply is known.
         try:
-            text, acp_tool_calls = await _exec_cli(model_id, entry, prompt, effort)
+            text, acp_tool_calls = await _exec_cli(model_id, entry, prompt, effort, files=files)
         except HTTPException as exc:
             yield error(str(exc.detail), exc.status_code)
             return
@@ -1518,7 +1669,7 @@ async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, reques
 
     async def run() -> None:
         try:
-            await _exec_cli(model_id, entry, prompt, effort, on_text=on_text)
+            await _exec_cli(model_id, entry, prompt, effort, on_text=on_text, files=files)
             await queue.put(None)
         except HTTPException as exc:
             await queue.put(exc)
@@ -1605,17 +1756,19 @@ async def chat_completions(request: Request):
     registry = scan_registry()
     if alias not in registry:
         cli_registry = scan_cli_registry()
+        alias = _cli_redirects.get(alias, alias) if alias not in cli_registry else alias
         if alias in cli_registry:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
-            prompt, temp_files = _format_cli_prompt_with_images(body.get("messages", []), tools=tools)
+            prompt, temp_files, files = _build_cli_prompt(
+                body.get("messages", []), tools=tools, max_bytes=cli_registry[alias].get("max_prompt_bytes"))
             effort = _extract_cli_effort(body) or body.get("effort")
             try:
                 if body.get("stream"):
                     return StreamingResponse(
-                        _stream_cli_completion(alias, cli_registry[alias], prompt, request, effort=effort, tools=tools),
+                        _stream_cli_completion(alias, cli_registry[alias], prompt, request, effort=effort, tools=tools, files=files),
                         media_type="text/event-stream",
                     )
-                return await _run_cli_completion(alias, cli_registry[alias], prompt, effort=effort, tools=tools)
+                return await _run_cli_completion(alias, cli_registry[alias], prompt, effort=effort, tools=tools, files=files)
             finally:
                 for p in temp_files:
                     p.unlink(missing_ok=True)

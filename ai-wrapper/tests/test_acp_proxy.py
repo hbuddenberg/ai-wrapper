@@ -89,3 +89,31 @@ def test_run_turn_rejects_permissions_and_refuses_client_methods(monkeypatch):
     assert text == "perm=no fs_error=True"
     assert calls == []
     assert seen == [text]
+
+
+def test_workdir_is_empty_temp_by_default(monkeypatch, tmp_path):
+    monkeypatch.delenv("ACP_WORKDIR", raising=False)
+    path, temporary = acp_proxy._resolve_workdir()
+    try:
+        assert temporary and os.listdir(path) == []
+    finally:
+        os.rmdir(path)
+
+
+def test_workdir_explicit_opt_in(monkeypatch, tmp_path):
+    monkeypatch.setenv("ACP_WORKDIR", str(tmp_path))
+    assert acp_proxy._resolve_workdir() == (str(tmp_path), False)
+
+
+def test_refusal_is_an_error_not_an_answer(monkeypatch):
+    import asyncio
+    import sys
+    from pathlib import Path
+
+    fake = str(Path(__file__).with_name("fake_acp_agent.py"))
+    monkeypatch.setenv("FAKE_STOP_REASON", "refusal")
+    monkeypatch.setattr(acp_proxy, "build_launch",
+                        lambda entry, model, effort: ([sys.executable, fake], dict(os.environ), {}, []))
+    with pytest.raises(acp_proxy.AcpRefusal) as exc:
+        asyncio.run(acp_proxy.run_turn(AGY, "m", "hola", timeout_s=20))
+    assert "perm=no" in str(exc.value)

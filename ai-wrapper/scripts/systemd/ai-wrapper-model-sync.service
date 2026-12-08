@@ -1,0 +1,8 @@
+[Unit]
+Description=Sync ai-wrapper models into Gentle Shell and Hermes
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/llama-cpp/ai-wrapper/scripts/sync_models.py
+TimeoutStartSec=600
