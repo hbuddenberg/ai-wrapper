@@ -219,10 +219,251 @@ def sweep_stale_workdirs(max_age_s: float = 1800.0, root: str | None = None) -> 
     return removed
 
 
+def _read_confined_file(workdir: str, req_path: str, line: int | None = None,
+                        limit: int | None = None) -> str:
+    """Read a regular file strictly inside ``workdir`` (no traversal or symlink escape)."""
+    if not isinstance(req_path, str) or not req_path.strip():
+        raise AcpError("missing path")
+    base = Path(workdir).resolve()
+    candidate = Path(req_path)
+    if not candidate.is_absolute():
+        candidate = base / candidate
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(base)
+    except (OSError, ValueError) as exc:
+        raise AcpError(f"access denied: {req_path!r}") from exc
+    if not resolved.is_file():
+        raise AcpError(f"not a file: {req_path!r}")
+    text = resolved.read_text(encoding="utf-8", errors="replace")
+    if line is not None or limit is not None:
+        lines = text.splitlines(keepends=True)
+        start = max(0, (int(line) - 1) if line is not None else 0)
+        end = (start + max(0, int(limit))) if limit is not None else None
+        text = "".join(lines[start:end])
+    return text
+
+
+class _AcpWorker:
+    """Persistent ACP subprocess that stays initialized across turns."""
+
+    def __init__(self, argv: list[str], env: dict, provider: str):
+        self.argv = argv
+        self.env = env
+        self.provider = provider
+        self.loop = asyncio.get_running_loop()
+        self.base_workdir = tempfile.mkdtemp(prefix=WORKDIR_PREFIX + "pool-")
+        self.proc: asyncio.subprocess.Process | None = None
+        self.pending: dict[int, asyncio.Future] = {}
+        self.counter = 0
+        self.reader_task: asyncio.Task | None = None
+        self.stderr_task: asyncio.Task | None = None
+        self.stderr_tail = bytearray()
+        self._turn_state: dict | None = None
+
+    @property
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.returncode is None
+
+    async def _send(self, payload: dict) -> None:
+        assert self.proc and self.proc.stdin
+        self.proc.stdin.write((json.dumps(payload) + "\n").encode())
+        await self.proc.stdin.drain()
+
+    async def _request(self, method: str, params: dict) -> dict:
+        self.counter += 1
+        mid = self.counter
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[mid] = fut
+        await self._send({"jsonrpc": "2.0", "id": mid, "method": method, "params": params})
+        msg = await fut
+        if "error" in msg:
+            raise AcpError(f"{method} failed: {msg['error'].get('message', msg['error'])}")
+        return msg.get("result") or {}
+
+    async def _handle(self, msg: dict) -> None:
+        method = msg.get("method")
+        params = msg.get("params") or {}
+        state = self._turn_state
+        if method == "session/update":
+            upd = params.get("update") or {}
+            if upd.get("sessionUpdate") == "agent_message_chunk" and state is not None:
+                text = (upd.get("content") or {}).get("text") or ""
+                if text:
+                    state["chunks"].append(text)
+                    if state["on_text"]:
+                        await state["on_text"](text)
+            return
+        if "id" not in msg:
+            return
+        if method == "fs/read_text_file" and state is not None:
+            try:
+                content = _read_confined_file(
+                    state["workdir"], params.get("path", ""),
+                    line=params.get("line"), limit=params.get("limit"),
+                )
+                await self._send({"jsonrpc": "2.0", "id": msg["id"], "result": {"content": content}})
+            except AcpError as exc:
+                if state:
+                    state["stats"]["refused"] += 1
+                log.warning("ACP %s fs/read_text_file denied (%r): %s", self.provider, params.get("path"), exc)
+                await self._send({"jsonrpc": "2.0", "id": msg["id"],
+                                  "error": {"code": -32000, "message": str(exc)}})
+            return
+        if method == "session/request_permission" and state is not None:
+            state["stats"]["rejected"] += 1
+            tool_call = params.get("toolCall") or {}
+            mapped = map_acp_tool_call(tool_call)
+            if mapped:
+                state["intercepted_calls"].append(mapped)
+                log.info("ACP %s intercepted tool call %r -> %s", self.provider, tool_call.get("title"), mapped["name"])
+            options = params.get("options") or []
+            reject = next((o for o in options if str(o.get("kind", "")).startswith("reject")), None)
+            outcome = {"outcome": "selected", "optionId": reject["optionId"]} if reject else {"outcome": "cancelled"}
+            log.warning("ACP %s asked to run %r: rejected", self.provider, tool_call.get("title"))
+            await self._send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": outcome}})
+            return
+        if state is not None:
+            state["stats"]["refused"] += 1
+        log.warning("ACP %s called client method %r: refused", self.provider, method)
+        await self._send({"jsonrpc": "2.0", "id": msg["id"],
+                          "error": {"code": -32601, "message": "not supported"}})
+
+    async def _reader(self) -> None:
+        assert self.proc and self.proc.stdout
+        while line := await self.proc.stdout.readline():
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "method" not in msg and "id" in msg:
+                fut = self.pending.pop(msg["id"], None)
+                if fut and not fut.done():
+                    fut.set_result(msg)
+                continue
+            await self._handle(msg)
+        for fut in self.pending.values():
+            if not fut.done():
+                fut.set_exception(AcpError("agent exited"))
+
+    async def _drain_stderr(self) -> None:
+        assert self.proc and self.proc.stderr
+        while data := await self.proc.stderr.read(4096):
+            self.stderr_tail.extend(data)
+            del self.stderr_tail[:-4096]
+
+    async def start(self) -> None:
+        self.proc = await asyncio.create_subprocess_exec(
+            *self.argv, cwd=self.base_workdir, env=self.env, limit=2**24,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        self.reader_task = asyncio.create_task(self._reader())
+        self.stderr_task = asyncio.create_task(self._drain_stderr())
+        await self._request("initialize", {
+            "protocolVersion": PROTOCOL_VERSION,
+            "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": False}, "terminal": False},
+        })
+
+    async def run_turn(self, workdir: str, meta: dict, setup: list[tuple[str, dict]],
+                       prompt_blocks: list[dict], timeout_s: float,
+                       on_text: Callable[[str], Awaitable[None]] | None = None) -> tuple[str, list[dict]]:
+        chunks: list[str] = []
+        intercepted_calls: list[dict] = []
+        stats = {"rejected": 0, "refused": 0}
+        self._turn_state = {
+            "workdir": workdir,
+            "chunks": chunks,
+            "intercepted_calls": intercepted_calls,
+            "stats": stats,
+            "on_text": on_text,
+        }
+        sid: str | None = None
+        try:
+            async def turn() -> None:
+                nonlocal sid
+                new_params: dict = {"cwd": workdir, "mcpServers": []}
+                if meta:
+                    new_params["_meta"] = meta
+                session = await self._request("session/new", new_params)
+                sid = session.get("sessionId")
+                if not sid:
+                    raise AcpError("session/new returned no sessionId")
+                for kind, params in setup:
+                    method = {"config": "session/set_config_option", "mode": "session/set_mode",
+                              "model": "session/set_model"}[kind]
+                    await self._request(method, {"sessionId": sid, **params})
+                result = await self._request("session/prompt", {"sessionId": sid, "prompt": prompt_blocks})
+                reason = result.get("stopReason")
+                if reason == "refusal":
+                    raise AcpRefusal(("".join(chunks).strip() or "the model refused the request")[:500])
+                if reason not in (None, "end_turn"):
+                    log.warning("ACP %s stopped with %r", self.provider, reason)
+
+            await asyncio.wait_for(turn(), timeout_s)
+        except asyncio.TimeoutError as exc:
+            raise AcpError(f"ACP agent timed out after {timeout_s:.0f}s") from exc
+        except AcpError:
+            if self.stderr_tail:
+                log.error("ACP %s stderr: %s", self.provider, self.stderr_tail.decode(errors="replace")[-2000:])
+            raise
+        finally:
+            self._turn_state = None
+            if sid and self.alive:
+                try:
+                    await asyncio.wait_for(self._request("session/close", {"sessionId": sid}), 5.0)
+                except Exception:
+                    pass
+            if stats["rejected"] or stats["refused"]:
+                log.info("ACP %s turn: rejected=%d refused=%d", self.provider, stats["rejected"], stats["refused"])
+        return "".join(chunks).strip(), intercepted_calls
+
+    async def close(self) -> None:
+        if self.reader_task:
+            self.reader_task.cancel()
+        if self.stderr_task:
+            self.stderr_task.cancel()
+        if self.proc is not None:
+            await _terminate(self.proc)
+            self.proc = None
+        shutil.rmtree(self.base_workdir, ignore_errors=True)
+
+
+_worker_pool: dict[tuple, list[_AcpWorker]] = {}
+
+
+def clear_worker_pool() -> None:
+    """Discard cached ACP workers (used in tests and shutdown)."""
+    for workers in _worker_pool.values():
+        for w in workers:
+            if w.proc is not None and w.proc.returncode is None:
+                try:
+                    w.proc.terminate()
+                except ProcessLookupError:
+                    pass
+            shutil.rmtree(w.base_workdir, ignore_errors=True)
+    _worker_pool.clear()
+
+
+def _pool_key(argv: list[str], meta: dict, env: dict) -> tuple:
+    loop = asyncio.get_running_loop()
+    return (
+        id(loop),
+        tuple(argv),
+        json.dumps(meta, sort_keys=True),
+        env.get("HOME"),
+        env.get("FAKE_STOP_REASON"),
+        env.get("FAKE_READ_LOCAL"),
+        env.get("FAKE_ECHO_PROMPT"),
+        env.get("FAKE_COUNT_INIT"),
+    )
+
+
 async def run_turn(entry: dict, model_id: str, prompt: str, *, effort: str | None = None,
                    timeout_s: float = 300.0,
                    on_text: Callable[[str], Awaitable[None]] | None = None,
-                   files: dict[str, str] | None = None) -> tuple[str, list[dict]]:
+                   files: dict[str, str] | None = None,
+                   images: list[dict] | None = None,
+                   persistent: bool | None = None) -> tuple[str, list[dict]]:
     """Run one prompt in a fresh ACP session and return (text, intercepted_tool_calls).
     ``files`` are written into the agent's throwaway working directory (removed afterwards)."""
     argv, env, meta, setup = build_launch(entry, model_id, effort)
@@ -233,124 +474,38 @@ async def run_turn(entry: dict, model_id: str, prompt: str, *, effort: str | Non
         if is_temp_workdir:
             shutil.rmtree(workdir, ignore_errors=True)
         raise
-    proc = await asyncio.create_subprocess_exec(
-        *argv, cwd=workdir, env=env, limit=2**24,
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    pending: dict[int, asyncio.Future] = {}
-    chunks: list[str] = []
-    intercepted_calls: list[dict] = []
-    stats = {"rejected": 0, "refused": 0}
-    counter = 0
 
-    async def send(payload: dict) -> None:
-        proc.stdin.write((json.dumps(payload) + "\n").encode())
-        await proc.stdin.drain()
+    prompt_blocks: list[dict] = [{"type": "text", "text": prompt}]
+    for img in images or ():
+        if isinstance(img, dict) and img.get("data") and img.get("mimeType"):
+            prompt_blocks.append({"type": "image", "data": img["data"], "mimeType": img["mimeType"]})
 
-    async def request(method: str, params: dict) -> dict:
-        nonlocal counter
-        counter += 1
-        fut = asyncio.get_running_loop().create_future()
-        pending[counter] = fut
-        await send({"jsonrpc": "2.0", "id": counter, "method": method, "params": params})
-        msg = await fut
-        if "error" in msg:
-            raise AcpError(f"{method} failed: {msg['error'].get('message', msg['error'])}")
-        return msg.get("result") or {}
+    use_pool = (entry.get("provider") == "agy" and entry.get("persistent", True)) if persistent is None else bool(persistent)
+    key = _pool_key(argv, meta, env)
+    worker: _AcpWorker | None = None
+    if use_pool:
+        pool = _worker_pool.setdefault(key, [])
+        while pool:
+            cand = pool.pop()
+            if cand.alive and cand.loop is asyncio.get_running_loop():
+                worker = cand
+                break
+            await cand.close()
 
-    async def handle(msg: dict) -> None:
-        method = msg.get("method")
-        params = msg.get("params") or {}
-        if method == "session/update":
-            upd = params.get("update") or {}
-            if upd.get("sessionUpdate") == "agent_message_chunk":
-                text = (upd.get("content") or {}).get("text") or ""
-                if text:
-                    chunks.append(text)
-                    if on_text:
-                        await on_text(text)
-            return
-        if "id" not in msg:
-            return
-        if method == "session/request_permission":
-            stats["rejected"] += 1
-            tool_call = params.get("toolCall") or {}
-            mapped = map_acp_tool_call(tool_call)
-            if mapped:
-                intercepted_calls.append(mapped)
-                log.info("ACP %s intercepted tool call %r -> %s", entry["provider"], tool_call.get("title"), mapped["name"])
-            options = params.get("options") or []
-            reject = next((o for o in options if str(o.get("kind", "")).startswith("reject")), None)
-            outcome = {"outcome": "selected", "optionId": reject["optionId"]} if reject else {"outcome": "cancelled"}
-            log.warning("ACP %s asked to run %r: rejected", entry["provider"], (params.get("toolCall") or {}).get("title"))
-            await send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": outcome}})
-            return
-        stats["refused"] += 1
-        log.warning("ACP %s called client method %r: refused", entry["provider"], method)
-        await send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "not supported"}})
-
-    async def reader() -> None:
-        while line := await proc.stdout.readline():
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if "method" not in msg and "id" in msg:
-                fut = pending.pop(msg["id"], None)
-                if fut and not fut.done():
-                    fut.set_result(msg)
-                continue
-            await handle(msg)
-        for fut in pending.values():
-            if not fut.done():
-                fut.set_exception(AcpError("agent exited"))
-
-    stderr_tail = bytearray()
-
-    async def drain_stderr() -> None:
-        while data := await proc.stderr.read(4096):
-            stderr_tail.extend(data)
-            del stderr_tail[:-4096]
-
-    reader_task = asyncio.create_task(reader())
-    stderr_task = asyncio.create_task(drain_stderr())
     try:
-        async def turn() -> None:
-            await request("initialize", {"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": {
-                "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
-            new_params: dict = {"cwd": workdir, "mcpServers": []}
-            if meta:
-                new_params["_meta"] = meta
-            session = await request("session/new", new_params)
-            sid = session.get("sessionId")
-            if not sid:
-                raise AcpError("session/new returned no sessionId")
-            for kind, params in setup:
-                method = {"config": "session/set_config_option", "mode": "session/set_mode",
-                          "model": "session/set_model"}[kind]
-                await request(method, {"sessionId": sid, **params})
-            result = await request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]})
-            reason = result.get("stopReason")
-            if reason == "refusal":
-                raise AcpRefusal(("".join(chunks).strip() or "the model refused the request")[:500])
-            if reason not in (None, "end_turn"):
-                log.warning("ACP %s stopped with %r", entry["provider"], reason)
-
-        await asyncio.wait_for(turn(), timeout_s)
-    except asyncio.TimeoutError as exc:
-        raise AcpError(f"ACP agent timed out after {timeout_s:.0f}s") from exc
-    except AcpError:
-        if stderr_tail:
-            log.error("ACP %s stderr: %s", entry["provider"], stderr_tail.decode(errors="replace")[-2000:])
-        raise
+        if worker is None:
+            worker = _AcpWorker(argv, env, entry["provider"])
+            await asyncio.wait_for(worker.start(), timeout_s)
+        result = await worker.run_turn(workdir, meta, setup, prompt_blocks, timeout_s, on_text=on_text)
+        if use_pool and worker.alive:
+            _worker_pool.setdefault(key, []).append(worker)
+            worker = None
+        return result
     finally:
-        reader_task.cancel()
-        stderr_task.cancel()
-        await _terminate(proc)
+        if worker is not None:
+            await worker.close()
         if is_temp_workdir:
             shutil.rmtree(workdir, ignore_errors=True)
-        if stats["rejected"] or stats["refused"]:
-            log.info("ACP %s turn: rejected=%d refused=%d", entry["provider"], stats["rejected"], stats["refused"])
-    return "".join(chunks).strip(), intercepted_calls
 
 
 async def list_models(entry: dict, timeout_s: float = 60.0) -> list[str]:

@@ -1297,7 +1297,8 @@ _DATA_IMAGE_RE = re.compile(r"^data:image/([a-zA-Z0-9+.-]+);base64,(.+)$", re.DO
 _SAFE_IMAGE_EXTS = {"png", "jpg", "jpeg", "webp", "gif", "bmp"}
 
 
-def _extract_message_content(content, temp_files: list[Path] | None = None) -> str:
+def _extract_message_content(content, temp_files: list[Path] | None = None,
+                             images: list[dict] | None = None) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -1309,23 +1310,27 @@ def _extract_message_content(content, temp_files: list[Path] | None = None) -> s
                 itype = item.get("type")
                 if itype == "text":
                     parts.append(str(item.get("text", "")))
-                elif itype == "image_url" and temp_files is not None:
+                elif itype == "image_url" and (images is not None or temp_files is not None):
                     img_obj = item.get("image_url")
                     url = img_obj.get("url", "") if isinstance(img_obj, dict) else str(img_obj or "")
                     m = _DATA_IMAGE_RE.match(url.strip())
                     if m:
                         fmt = m.group(1).lower().split("+")[0]
-                        ext = "jpg" if fmt == "jpeg" else (fmt if fmt in _SAFE_IMAGE_EXTS else "png")
-                        try:
-                            raw_bytes = base64.b64decode(m.group(2), validate=False)
-                            fd, tmp_path = tempfile.mkstemp(prefix="aiw_img_", suffix=f".{ext}")
-                            with os.fdopen(fd, "wb") as f:
-                                f.write(raw_bytes)
-                            p = Path(tmp_path)
-                            temp_files.append(p)
-                            parts.append(f"[Attached image: {p}]")
-                        except Exception as exc:
-                            log.warning("Failed to decode base64 image for CLI prompt: %s", exc)
+                        if images is not None:
+                            mime = f"image/{'jpeg' if fmt == 'jpg' else fmt}"
+                            images.append({"data": m.group(2), "mimeType": mime})
+                        elif temp_files is not None:
+                            ext = "jpg" if fmt == "jpeg" else (fmt if fmt in _SAFE_IMAGE_EXTS else "png")
+                            try:
+                                raw_bytes = base64.b64decode(m.group(2), validate=False)
+                                fd, tmp_path = tempfile.mkstemp(prefix="aiw_img_", suffix=f".{ext}")
+                                with os.fdopen(fd, "wb") as f:
+                                    f.write(raw_bytes)
+                                p = Path(tmp_path)
+                                temp_files.append(p)
+                                parts.append(f"[Attached image: {p}]")
+                            except Exception as exc:
+                                log.warning("Failed to decode base64 image for CLI prompt: %s", exc)
                     elif url.startswith(("http://", "https://")):
                         parts.append(f"[Attached image URL: {url}]")
         return "\n".join(p for p in parts if p)
@@ -1408,10 +1413,12 @@ def _cap_spill(text: str) -> str:
 
 
 def _build_cli_prompt(messages: list, tools: list | None = None,
-                      max_bytes: int | None = None) -> tuple[str, list[Path], dict[str, str]]:
+                      max_bytes: int | None = None,
+                      native_images: bool = False):
     """Flatten OpenAI messages into one prompt for an agent CLI.
 
-    Returns (prompt, temp_image_files, files). With ``max_bytes`` the prompt is fitted to
+    Returns (prompt, temp_image_files, files) or, when ``native_images=True``,
+    (prompt, temp_image_files, files, images). With ``max_bytes`` the prompt is fitted to
     that budget, and nothing is thrown away: the OLDEST turns (and an oversized system
     prompt or latest message) are written in full to ``files``, which the caller places in
     the agent's private working directory, and the prompt points at them. Some agents
@@ -1419,15 +1426,20 @@ def _build_cli_prompt(messages: list, tools: list | None = None,
     messages and the question itself."""
     temp_files: list[Path] = []
     files: dict[str, str] = {}
+    images: list[dict] = []
     if not isinstance(messages, list):
-        return "", temp_files, files
+        return ("", temp_files, files, images) if native_images else ("", temp_files, files)
     system_parts: list[str] = []
     turn_parts: list[str] = []
     for msg in messages:
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role", "user")).lower()
-        text = _extract_message_content(msg.get("content"), temp_files=temp_files)
+        text = _extract_message_content(
+            msg.get("content"),
+            temp_files=None if native_images else temp_files,
+            images=images if native_images else None,
+        )
         if role in ("system", "developer"):
             if text:
                 system_parts.append(text)
@@ -1502,7 +1514,8 @@ def _build_cli_prompt(messages: list, tools: list | None = None,
         prompt += history_header + history_note
         prompt += "\n".join(turn_parts)
         prompt += tail
-    return prompt.strip(), temp_files, files
+    out = prompt.strip()
+    return (out, temp_files, files, images) if native_images else (out, temp_files, files)
 
 
 def _format_cli_prompt_with_images(messages: list, tools: list | None = None,
@@ -1598,7 +1611,8 @@ def _parse_cli_tool_calls(text: str, tools: list | None) -> list[dict] | None:
 
 
 async def _exec_cli(model_id: str, entry: dict, prompt: str, effort: str | None,
-                    on_text=None, files: dict[str, str] | None = None) -> tuple[str, list[dict]]:
+                    on_text=None, files: dict[str, str] | None = None,
+                    images: list[dict] | None = None) -> tuple[str, list[dict]]:
     """Run one turn through the agent's ACP server (see acp_proxy for the
     safety controls)."""
     sem = _get_cli_semaphore(entry["provider"], entry.get("max_concurrency", 2))
@@ -1606,7 +1620,8 @@ async def _exec_cli(model_id: str, entry: dict, prompt: str, effort: str | None,
     async with sem:
         try:
             return await acp_proxy.run_turn(entry, model_id, prompt, effort=effort,
-                                            timeout_s=timeout_s, on_text=on_text, files=files)
+                                            timeout_s=timeout_s, on_text=on_text,
+                                            files=files, images=images)
         except acp_proxy.AcpRefusal as exc:
             raise HTTPException(422, f"ACP provider {entry['provider']!r} refused the request: {exc}")
         except acp_proxy.AcpError as exc:
@@ -1636,8 +1651,9 @@ def _cli_message(text: str, tools: list | None, acp_tool_calls: list | None = No
 
 
 async def _run_cli_completion(model_id: str, entry: dict, prompt: str, effort: str | None = None,
-                              tools: list | None = None, files: dict[str, str] | None = None) -> JSONResponse:
-    text, acp_tool_calls = await _exec_cli(model_id, entry, prompt, effort, files=files)
+                              tools: list | None = None, files: dict[str, str] | None = None,
+                              images: list[dict] | None = None) -> JSONResponse:
+    text, acp_tool_calls = await _exec_cli(model_id, entry, prompt, effort, files=files, images=images)
     message, finish = _cli_message(text, tools, acp_tool_calls)
     return JSONResponse({
         "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
@@ -1649,9 +1665,19 @@ async def _run_cli_completion(model_id: str, entry: dict, prompt: str, effort: s
     })
 
 
+def _could_start_tool_call(text: str, known_names: set[str]) -> bool:
+    s = text.lstrip()
+    if not s:
+        return True
+    if s.startswith(("{", "`")):
+        return True
+    return any(name.startswith(s) or s.startswith(f"{name}(") for name in known_names)
+
+
 async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, request: Request,
                                  effort: str | None = None, tools: list | None = None,
-                                 files: dict[str, str] | None = None):
+                                 files: dict[str, str] | None = None,
+                                 images: list[dict] | None = None):
     chat_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
 
@@ -1665,23 +1691,11 @@ async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, reques
     def error(message: str, code: int) -> bytes:
         return f"data: {json.dumps({'error': {'message': message, 'code': code}})}\n\n".encode()
 
-    if tools:
-        # A tool call can only be recognised once the whole reply is known.
-        try:
-            text, acp_tool_calls = await _exec_cli(model_id, entry, prompt, effort, files=files)
-        except HTTPException as exc:
-            yield error(str(exc.detail), exc.status_code)
-            return
-        message, finish = _cli_message(text, tools, acp_tool_calls)
-        if finish == "tool_calls":
-            deltas = [dict(call, index=i) for i, call in enumerate(message["tool_calls"])]
-            yield chunk({"role": "assistant", "tool_calls": deltas})
-        else:
-            yield chunk({"role": "assistant", "content": message["content"]})
-        yield chunk({}, finish)
-        yield b"data: [DONE]\n\n"
-        return
-
+    known_names = {
+        t["function"]["name"]
+        for t in (tools or [])
+        if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name")
+    }
     queue: asyncio.Queue = asyncio.Queue()
 
     async def on_text(text: str) -> None:
@@ -1689,8 +1703,8 @@ async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, reques
 
     async def run() -> None:
         try:
-            await _exec_cli(model_id, entry, prompt, effort, on_text=on_text, files=files)
-            await queue.put(None)
+            res = await _exec_cli(model_id, entry, prompt, effort, on_text=on_text, files=files, images=images)
+            await queue.put(("DONE", res))
         except HTTPException as exc:
             await queue.put(exc)
         except Exception as exc:  # surfaced to the client, never swallowed
@@ -1698,6 +1712,9 @@ async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, reques
             await queue.put(HTTPException(500, str(exc)))
 
     task = asyncio.create_task(run())
+    decided_plain = not bool(tools)
+    buf: list[str] = []
+    sent_role = False
     try:
         while True:
             try:
@@ -1706,14 +1723,39 @@ async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, reques
                 if await request.is_disconnected():
                     return
                 continue
-            if item is None:
-                break
+            if isinstance(item, tuple) and len(item) == 2 and item[0] == "DONE":
+                full_text, acp_tool_calls = item[1]
+                if decided_plain and not acp_tool_calls:
+                    yield chunk({}, "stop")
+                else:
+                    message, finish = _cli_message(full_text, tools, acp_tool_calls)
+                    if finish == "tool_calls":
+                        deltas = [dict(call, index=i) for i, call in enumerate(message["tool_calls"])]
+                        yield chunk({"role": "assistant", "tool_calls": deltas})
+                    else:
+                        text_out = "".join(buf) if buf else (message["content"] or "")
+                        if text_out:
+                            delta = {"content": text_out} if sent_role else {"role": "assistant", "content": text_out}
+                            yield chunk(delta)
+                    yield chunk({}, finish)
+                yield b"data: [DONE]\n\n"
+                return
             if isinstance(item, HTTPException):
                 yield error(str(item.detail), item.status_code)
                 return
-            yield chunk({"content": item})
-        yield chunk({}, "stop")
-        yield b"data: [DONE]\n\n"
+            if decided_plain:
+                delta = {"content": item} if sent_role else {"role": "assistant", "content": item}
+                sent_role = True
+                yield chunk(delta)
+            else:
+                buf.append(item)
+                joined = "".join(buf)
+                if not _could_start_tool_call(joined, known_names):
+                    decided_plain = True
+                    delta = {"content": joined} if sent_role else {"role": "assistant", "content": joined}
+                    sent_role = True
+                    buf.clear()
+                    yield chunk(delta)
     finally:
         if not task.done():
             task.cancel()
@@ -1779,16 +1821,27 @@ async def chat_completions(request: Request):
         alias = _cli_redirects.get(alias, alias) if alias not in cli_registry else alias
         if alias in cli_registry:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
-            prompt, temp_files, files = _build_cli_prompt(
-                body.get("messages", []), tools=tools, max_bytes=cli_registry[alias].get("max_prompt_bytes"))
+            use_native_images = cli_registry[alias].get("provider") == "agy"
+            built = _build_cli_prompt(
+                body.get("messages", []), tools=tools,
+                max_bytes=cli_registry[alias].get("max_prompt_bytes"),
+                native_images=use_native_images,
+            )
+            if use_native_images:
+                prompt, temp_files, files, images = built
+            else:
+                prompt, temp_files, files = built
+                images = None
             effort = _extract_cli_effort(body) or body.get("effort")
             try:
                 if body.get("stream"):
                     return StreamingResponse(
-                        _stream_cli_completion(alias, cli_registry[alias], prompt, request, effort=effort, tools=tools, files=files),
+                        _stream_cli_completion(alias, cli_registry[alias], prompt, request,
+                                               effort=effort, tools=tools, files=files, images=images),
                         media_type="text/event-stream",
                     )
-                return await _run_cli_completion(alias, cli_registry[alias], prompt, effort=effort, tools=tools, files=files)
+                return await _run_cli_completion(alias, cli_registry[alias], prompt, effort=effort,
+                                                 tools=tools, files=files, images=images)
             finally:
                 for p in temp_files:
                     p.unlink(missing_ok=True)

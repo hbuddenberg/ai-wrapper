@@ -91,6 +91,80 @@ def test_run_turn_rejects_permissions_and_refuses_client_methods(monkeypatch):
     assert seen == [text]
 
 
+def test_run_turn_allows_confined_fs_read_only_for_context_files(monkeypatch):
+    import asyncio
+    import sys
+    from pathlib import Path
+
+    fake = str(Path(__file__).with_name("fake_acp_agent.py"))
+    monkeypatch.setenv("FAKE_READ_LOCAL", "conversation_history.md")
+    monkeypatch.setattr(acp_proxy, "build_launch",
+                        lambda entry, model, effort: ([sys.executable, fake], dict(os.environ), {}, []))
+
+    text, _ = asyncio.run(acp_proxy.run_turn(
+        AGY, "m", "hola", timeout_s=20,
+        files={"conversation_history.md": "linea1\nlinea2\n"},
+    ))
+    assert "local=linea1\nlinea2" in text
+    assert "fs_error=True" in text
+
+
+def test_run_turn_rejects_path_traversal_in_fs_read(monkeypatch):
+    import asyncio
+    import sys
+    from pathlib import Path
+
+    fake = str(Path(__file__).with_name("fake_acp_agent.py"))
+    monkeypatch.setenv("FAKE_READ_LOCAL", "../outside.txt")
+    monkeypatch.setattr(acp_proxy, "build_launch",
+                        lambda entry, model, effort: ([sys.executable, fake], dict(os.environ), {}, []))
+
+    text, _ = asyncio.run(acp_proxy.run_turn(
+        AGY, "m", "hola", timeout_s=20,
+        files={"conversation_history.md": "ok"},
+    ))
+    assert "local_error=True" in text
+
+
+def test_run_turn_sends_native_image_blocks(monkeypatch):
+    import asyncio
+    import sys
+    from pathlib import Path
+
+    fake = str(Path(__file__).with_name("fake_acp_agent.py"))
+    monkeypatch.setenv("FAKE_ECHO_PROMPT", "1")
+    monkeypatch.setattr(acp_proxy, "build_launch",
+                        lambda entry, model, effort: ([sys.executable, fake], dict(os.environ), {}, []))
+
+    text, _ = asyncio.run(acp_proxy.run_turn(
+        AGY, "m", "describe", timeout_s=20,
+        images=[{"data": "AAAA", "mimeType": "image/png"}],
+    ))
+    assert "images=1:image/png" in text
+
+
+def test_persistent_worker_reuses_process_across_turns(monkeypatch):
+    import asyncio
+    import sys
+    from pathlib import Path
+
+    fake = str(Path(__file__).with_name("fake_acp_agent.py"))
+    monkeypatch.setenv("FAKE_COUNT_INIT", "1")
+    monkeypatch.setattr(acp_proxy, "build_launch",
+                        lambda entry, model, effort: ([sys.executable, fake], dict(os.environ), {}, []))
+    acp_proxy.clear_worker_pool()
+
+    async def both():
+        t1, _ = await acp_proxy.run_turn(AGY, "m", "uno", timeout_s=20, persistent=True)
+        t2, _ = await acp_proxy.run_turn(AGY, "m", "dos", timeout_s=20, persistent=True)
+        return t1, t2
+
+    t1, t2 = asyncio.run(both())
+    acp_proxy.clear_worker_pool()
+    assert "init=1" in t1 and "init=1" in t2
+    assert "sessions=1" in t1 and "sessions=2" in t2
+
+
 def test_workdir_is_empty_temp_by_default(monkeypatch, tmp_path):
     monkeypatch.delenv("ACP_WORKDIR", raising=False)
     path, temporary = acp_proxy._resolve_workdir()

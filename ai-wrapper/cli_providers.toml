@@ -17,9 +17,6 @@ timeout_s = 300
 # session/set_config_option fail with "Unknown model ID".
 [providers.agy.models]
 "gemini-4-hydrogen" = { context_length = 131072, default_effort = "medium", supports_effort = true, supports_vision = true }
-# Pinned variants: agy does not list them over ACP but accepts them, and `agy models` does.
-"gemini-4-hydrogen-high" = { context_length = 131072, supports_effort = false, supports_vision = true }
-"gemini-4-hydrogen-xhigh" = { context_length = 131072, supports_effort = false, supports_vision = true }
 
 [providers.claude]
 binary = "/var/home/hbuddenberg/.local/bin/claude"
