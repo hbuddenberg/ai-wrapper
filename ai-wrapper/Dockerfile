@@ -23,6 +23,6 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 WORKDIR /app
 COPY --from=builder /wheels /wheels
 RUN pip install --no-cache-dir /wheels/* && rm -rf /wheels
-COPY main.py acp_proxy.py catalog.py cli_providers.toml ./
+COPY main.py acp_proxy.py catalog.py taxonomy.py cli_providers.toml ./
 EXPOSE 8000
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

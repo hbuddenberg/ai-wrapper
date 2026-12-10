@@ -36,6 +36,7 @@ ENGINE_NETWORK = os.getenv("ENGINE_NETWORK", "nuc-infra_ai-isolated-net")
 GH_USER = os.getenv("GH_USER", "")
 import acp_proxy  # noqa: E402
 import catalog  # noqa: E402
+import taxonomy  # noqa: E402
 
 API_KEY = os.getenv("WRAPPER_API_KEY", "")
 ALLOW_ANONYMOUS = os.getenv("ALLOW_ANONYMOUS", "").lower() == "true"
@@ -236,6 +237,7 @@ def scan_cli_registry() -> dict[str, dict]:
                 "acp_model": mdata.get("acp_model") if isinstance(mdata, dict) else None,
                 "max_prompt_bytes": int((mdata.get("max_prompt_bytes") if isinstance(mdata, dict) else None)
                                         or pdata.get("max_prompt_bytes") or 0) or None,
+                "meta": taxonomy.meta_from(mdata, pdata),
             }
     parsed, _cli_redirects = catalog.apply(parsed, providers, _catalog_state)
     _cli_registry = parsed
@@ -313,6 +315,7 @@ def scan_api_registry() -> dict[str, dict]:
                 "supports_reasoning_effort": bool(m.get("supports_reasoning_effort", False)),
                 "supports_tools": bool(m.get("supports_tools", True)),
                 "supports_vision": bool(m.get("supports_vision", False)),
+                "meta": taxonomy.meta_from(m, pdata),
             }
     # Exclude ids duplicated across providers (same rule as the GGUF registry)
     for model_id in [mid for mid, n in ids.items() if n > 1]:
@@ -504,6 +507,7 @@ def scan_registry() -> dict[str, dict]:
                 "folder": folder,
                 "file": file_val,
                 "args": args,
+                "meta": taxonomy.meta_from(model),
             }))
         except Exception as exc:
             log.warning("Invalid config %s: %s", cfg_path, exc)
@@ -961,11 +965,8 @@ async def unload_engine(request: Request):
         return {"status": "unloaded", "previous_model": prev}
 
 
-@app.get("/v1/models")
-@app.get("/models")
-@app.get("/api/models")
-async def list_models(request: Request):
-    check_auth(request)
+def _build_model_items() -> list[dict]:
+    """Every published model (local, CLI agent, API) with its taxonomy fields."""
     registry = scan_registry()
     items = []
     for alias, entry in registry.items():
@@ -1002,7 +1003,8 @@ async def list_models(request: Request):
             },
             "modalities": ["text", "image"] if has_vision else ["text"],
         }
-        items.append(m_item)
+        items.append({**m_item, **taxonomy.classify(
+            alias, kind="local", provider=entry.get("engine", "nuc"), args=args, meta=entry.get("meta"))})
     for model_id, centry in scan_cli_registry().items():
         ctx_len = centry["context_length"]
         max_out = centry.get("max_output_tokens", 8192)
@@ -1032,6 +1034,7 @@ async def list_models(request: Request):
                 "reasoning_effort": sup_effort,
             },
             "modalities": ["text", "image"] if has_vision else ["text"],
+            **taxonomy.classify(model_id, kind="cli", provider=centry["provider"], meta=centry.get("meta")),
         })
     for model_id, aentry in scan_api_registry().items():
         ctx_len = aentry["context_length"]
@@ -1062,13 +1065,30 @@ async def list_models(request: Request):
                 "reasoning_effort": sup_effort,
             },
             "modalities": ["text", "image"] if has_vision else ["text"],
+            **taxonomy.classify(model_id, kind="api", provider=aentry["provider"], meta=aentry.get("meta")),
         })
+    return items
+
+
+@app.get("/v1/models")
+@app.get("/models")
+@app.get("/api/models")
+async def list_models(request: Request):
+    check_auth(request)
+    items = _build_model_items()
     return {
         "object": "list",
         "data": items,
         "models": items,
         "catalog": _catalog_state.snapshot(),
     }
+
+
+@app.get("/v1/catalog")
+async def model_catalog(request: Request, category: str | None = None):
+    """Models grouped by category > subcategory, and by original provider."""
+    check_auth(request)
+    return taxonomy.group(_build_model_items(), category)
 
 
 @app.get("/api/tags")
