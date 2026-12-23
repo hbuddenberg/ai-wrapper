@@ -1761,20 +1761,92 @@ async def _exec_cli(model_id: str, entry: dict, prompt: str, effort: str | None,
             raise HTTPException(status, f"ACP provider {entry['provider']!r} failed: {exc}")
 
 
+_ACP_CMD_TOOLS = ("terminal", "bash", "shell", "run_command", "execute", "exec", "sh")
+_ACP_READ_TOOLS = ("file", "read", "read_file", "view_file", "cat")
+_ACP_WRITE_TOOLS = ("file", "write", "write_file", "edit_file", "save_file")
+_ACP_CMD_KEYS = ("command", "cmd", "CommandLine", "script")
+_ACP_PATH_KEYS = ("path", "file_path", "filePath", "Path", "file")
+_ACP_CONTENT_KEYS = ("content", "text", "contents", "data")
+
+
+def _client_tool_schemas(tools: list | None) -> dict[str, set[str]]:
+    """name -> property names of every function tool the client offered."""
+    out: dict[str, set[str]] = {}
+    for t in tools or []:
+        fn = t.get("function") if isinstance(t, dict) else None
+        if not isinstance(fn, dict) or not fn.get("name"):
+            continue
+        params = fn.get("parameters")
+        props = params.get("properties") if isinstance(params, dict) else None
+        out[fn["name"]] = set(props) if isinstance(props, dict) else set()
+    return out
+
+
+def _pick_key(props: set[str], candidates: tuple[str, ...]) -> str:
+    return next((k for k in candidates if k in props), candidates[0])
+
+
+def _resolve_acp_tool_calls(calls: list | None, tools: list | None) -> list[dict]:
+    """Translate the ACP agent's internal tool calls (named after Hermes'
+    ``terminal``/``file``) into tools the client really offered, e.g. ``bash``
+    for pi. Calls the client cannot execute are dropped: emitting a call to an
+    unknown tool only makes the client error and the model retry in a loop."""
+    client = _client_tool_schemas(tools)
+    resolved: list[dict] = []
+    for call in calls or []:
+        name = call.get("name")
+        args = call.get("arguments")
+        args = args if isinstance(args, dict) else {}
+        if name in client:
+            resolved.append(call)
+            continue
+        target = None
+        mapped_args: dict = {}
+        if name == "terminal":
+            target = next((n for n in _ACP_CMD_TOOLS if n in client), None)
+            if target and args.get("command"):
+                mapped_args = {_pick_key(client[target], _ACP_CMD_KEYS): args["command"]}
+            else:
+                target = None
+        elif name == "file" and args.get("path"):
+            action = args.get("action")
+            if action == "read":
+                target = next((n for n in _ACP_READ_TOOLS if n in client), None)
+                if target:
+                    mapped_args = {_pick_key(client[target], _ACP_PATH_KEYS): args["path"]}
+            elif action == "write":
+                target = next((n for n in _ACP_WRITE_TOOLS if n in client), None)
+                if target:
+                    mapped_args = {_pick_key(client[target], _ACP_PATH_KEYS): args["path"]}
+                    if args.get("content") is not None:
+                        mapped_args[_pick_key(client[target], _ACP_CONTENT_KEYS)] = args["content"]
+        if target:
+            resolved.append({"name": target, "arguments": mapped_args})
+        else:
+            log.warning("ACP tool call %r dropped: client offers no matching tool (%s)",
+                        name, ", ".join(sorted(client)) or "none")
+    return resolved
+
+
 def _cli_message(text: str, tools: list | None, acp_tool_calls: list | None = None) -> tuple[dict, str]:
     if acp_tool_calls:
-        calls = [
-            {
-                "id": f"call_{uuid.uuid4().hex[:24]}",
-                "type": "function",
-                "function": {
-                    "name": tc["name"],
-                    "arguments": json.dumps(tc["arguments"], ensure_ascii=False) if isinstance(tc["arguments"], dict) else str(tc["arguments"]),
-                },
-            }
-            for tc in acp_tool_calls
-        ]
-        return {"role": "assistant", "content": None, "tool_calls": calls}, "tool_calls"
+        resolved = _resolve_acp_tool_calls(acp_tool_calls, tools)
+        if resolved:
+            calls = [
+                {
+                    "id": f"call_{uuid.uuid4().hex[:24]}",
+                    "type": "function",
+                    "function": {
+                        "name": tc["name"],
+                        "arguments": json.dumps(tc["arguments"], ensure_ascii=False) if isinstance(tc["arguments"], dict) else str(tc["arguments"]),
+                    },
+                }
+                for tc in resolved
+            ]
+            return {"role": "assistant", "content": None, "tool_calls": calls}, "tool_calls"
+        if not text.strip():
+            text = ("[ai-wrapper] The model asked to run a tool this client does not provide, "
+                    "so the call was dropped. Retry without tools or expose a matching tool.")
 
     calls = _parse_cli_tool_calls(text, tools)
     if calls:
@@ -1857,7 +1929,8 @@ async def _stream_cli_completion(model_id: str, entry: dict, prompt: str, reques
                 continue
             if isinstance(item, tuple) and len(item) == 2 and item[0] == "DONE":
                 full_text, acp_tool_calls = item[1]
-                if decided_plain and not acp_tool_calls:
+                dropped = bool(acp_tool_calls) and not _resolve_acp_tool_calls(acp_tool_calls, tools)
+                if decided_plain and (not acp_tool_calls or (dropped and full_text.strip())):
                     yield chunk({}, "stop")
                 else:
                     message, finish = _cli_message(full_text, tools, acp_tool_calls)
