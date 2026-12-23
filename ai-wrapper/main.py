@@ -94,7 +94,7 @@ PODMAN_RUN_TIMEOUT_S = _parse_podman_timeout("PODMAN_RUN_TIMEOUT_S", 300.0)
 def _parse_engine_ports(env: str) -> dict:
     # Per-engine published host port. Engines are mutually exclusive on the GPU,
     # so only the active engine's port is live at a time. Override via ENGINE_PORTS.
-    out = {"llama-cuda": 5121, "llama-atomic": 5122, "llama-tom": 5123}
+    out = {"llama-cuda": 5121, "llama-atomic": 5122, "llama-tom": 5123, "llama-betelgeuse": 5124}
     for item in (env or "").split(","):
         if ":" in item:
             k, v = item.split(":", 1)
@@ -1220,7 +1220,7 @@ def _normalize_effort(value) -> str | None:
     return eff if eff in EFFORT_BUDGETS else None
 
 
-def _apply_local_effort(body: dict, client_set_limit: bool) -> None:
+def _apply_local_effort(body: dict, client_set_limit: bool, supports_reasoning_effort: bool = True) -> None:
     """Translate reasoning_effort/effort into llama-server's thinking_budget_tokens.
     An explicit thinking_budget_tokens from the client always wins. When the client
     did not set a generation limit, max_tokens is widened so thinking cannot
@@ -1233,7 +1233,7 @@ def _apply_local_effort(body: dict, client_set_limit: bool) -> None:
         log.warning("Ignoring unknown reasoning effort %r", raw)
     if eff is None:
         eff = _normalize_effort(LOCAL_DEFAULT_EFFORT) or "medium"
-    if eff in ("low", "medium", "high"):
+    if supports_reasoning_effort and eff in ("low", "medium", "high"):
         body["reasoning_effort"] = eff  # templates that understand it (e.g. gpt-oss)
     else:
         body.pop("reasoning_effort", None)
@@ -1291,6 +1291,138 @@ def _normalize_messages(messages: list) -> list:
         else:
             normalized.append(item)
     return normalized
+
+
+def _canonical_tool_call_sig(call: dict) -> tuple[str, str]:
+    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+    name = str(fn.get("name") or call.get("name") or "").strip()
+    raw_args = fn.get("arguments") if "arguments" in fn else call.get("arguments", "")
+    if isinstance(raw_args, dict):
+        args = json.dumps(raw_args, sort_keys=True, ensure_ascii=False)
+    elif isinstance(raw_args, str):
+        try:
+            args = json.dumps(json.loads(raw_args), sort_keys=True, ensure_ascii=False)
+        except ValueError:
+            args = raw_args.strip()
+    else:
+        args = str(raw_args)
+    return name, args
+
+
+# Max consecutive identical assistant outputs (tool calls or plain text) tolerated
+# before the loop guards intervene.
+LOOP_GUARD_THRESHOLD = 6
+# Floors applied (never lowered) to a request whose plain-text replies loop.
+LOOP_GUARD_REPEAT_PENALTY = 1.1
+LOOP_GUARD_PRESENCE_PENALTY = 0.5
+
+
+def _detect_tool_loop(messages: list, threshold: int = LOOP_GUARD_THRESHOLD) -> str | None:
+    """Return the tool name if the last ``threshold`` assistant turns repeated
+    the exact same tool call(s) without a user turn in between."""
+    if not isinstance(messages, list) or threshold < 2:
+        return None
+    sigs: list[tuple[tuple[str, str], ...]] = []
+    for msg in reversed(messages):
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "user":
+            break
+        if role in ("tool", "system", "developer"):
+            continue
+        if role == "assistant":
+            calls = msg.get("tool_calls")
+            if not isinstance(calls, list) or not calls:
+                break
+            sigs.append(tuple(_canonical_tool_call_sig(c) for c in calls if isinstance(c, dict)))
+            if len(sigs) >= threshold:
+                break
+    if len(sigs) < threshold:
+        return None
+    first = sigs[0]
+    if first and all(s == first for s in sigs):
+        return first[0][0] or "unknown"
+    return None
+
+
+def _apply_tool_loop_guard(body: dict, threshold: int = LOOP_GUARD_THRESHOLD) -> str | None:
+    """Break runaway identical tool-call loops by stripping tools for this turn."""
+    if not body.get("tools") or body.get("tool_choice") == "none":
+        return None
+    msgs = body.get("messages")
+    repeated = _detect_tool_loop(msgs, threshold=threshold)
+    if not repeated:
+        return None
+    log.warning("Tool loop detected (%s repeated >=%d times); forcing plain-text reply", repeated, threshold)
+    body.pop("tools", None)
+    body.pop("tool_choice", None)
+    body.pop("parallel_tool_calls", None)
+    msgs.append({
+        "role": "user",
+        "content": (
+            f"[Loop guard]: You have called `{repeated}` identically {threshold}+ times in a row "
+            "without making progress. Do not call any tools. Respond directly to the user in plain "
+            "text explaining what you tried, what is blocking you, or what you need."
+        ),
+    })
+    return repeated
+
+
+def _reply_text(content) -> str:
+    """Whitespace-normalized text of an assistant message (str or text parts)."""
+    if isinstance(content, list):
+        content = "".join(
+            p.get("text", "") for p in content
+            if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
+        )
+    if not isinstance(content, str):
+        return ""
+    return " ".join(content.split())
+
+
+def _detect_text_loop(messages: list, threshold: int = LOOP_GUARD_THRESHOLD) -> bool:
+    """True if the last ``threshold`` assistant replies are the same plain text.
+
+    User/tool/system turns between replies do not reset the streak (a user
+    insisting on the same question still yields a loop); a tool-call turn, an
+    empty reply or a different reply does.
+    """
+    if not isinstance(messages, list) or threshold < 2:
+        return False
+    seen: list[str] = []
+    for msg in reversed(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        if msg.get("tool_calls"):
+            break
+        text = _reply_text(msg.get("content"))
+        if not text or (seen and text != seen[0]):
+            break
+        seen.append(text)
+        if len(seen) >= threshold:
+            return True
+    return False
+
+
+def _apply_text_loop_guard(body: dict, threshold: int = LOOP_GUARD_THRESHOLD) -> bool:
+    """Break runaway identical plain-text replies: add a note and raise the
+    repetition penalties for this response (never lowering client values)."""
+    msgs = body.get("messages")
+    if not _detect_text_loop(msgs, threshold=threshold):
+        return False
+    log.warning("Text loop detected (>=%d identical replies); raising repetition penalties", threshold)
+    body["repeat_penalty"] = max(float(body.get("repeat_penalty") or 0), LOOP_GUARD_REPEAT_PENALTY)
+    body["presence_penalty"] = max(float(body.get("presence_penalty") or 0), LOOP_GUARD_PRESENCE_PENALTY)
+    msgs.append({
+        "role": "user",
+        "content": (
+            f"[Loop guard]: Your last {threshold}+ replies were identical. Do not repeat that reply. "
+            "Answer differently: give new information, a different approach, or say plainly what "
+            "is blocking you."
+        ),
+    })
+    return True
 
 
 _DATA_IMAGE_RE = re.compile(r"^data:image/([a-zA-Z0-9+.-]+);base64,(.+)$", re.DOTALL)
@@ -1814,6 +1946,8 @@ async def _run_api_completion(model_id: str, entry: dict, body: dict, request: R
 async def chat_completions(request: Request):
     check_auth(request)
     body = await request.json()
+    _apply_tool_loop_guard(body)
+    _apply_text_loop_guard(body)
     alias = body.get("model")
     registry = scan_registry()
     if alias not in registry:
@@ -1856,7 +1990,7 @@ async def chat_completions(request: Request):
     _normalize_gguf_reasoning(body)
     model_args = registry[alias].get("args", {})
     if model_args.get("supports_reasoning", True):
-        _apply_local_effort(body, client_set_limit)
+        _apply_local_effort(body, client_set_limit, bool(model_args.get("supports_reasoning_effort", True)))
     else:
         for k in ("reasoning_effort", "effort", "thinking_budget_tokens"):
             body.pop(k, None)
