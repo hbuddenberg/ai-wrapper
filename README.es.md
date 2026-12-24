@@ -86,7 +86,7 @@ systemctl --user list-timers llama-auto-upgrade.timer   # próxima corrida (dom 
 
 | Modelo | Engine | Notas |
 |--------|--------|-------|
-| rocinante-x-12b-v1 (activo) | llama-cuda | Q4_K_M, KV q4_0, ngl 99 |
+| mn-violet-lotus-12b (activo) | llama-cuda | Q4_K_M, KV q8_0, ngl 99, 32k ctx, template `chatml` + `stop` por modelo |
 | gemma-4-12b-it-heretic | llama-cuda | mmproj visión, thinking (--jinja) |
 | ornith-1.0-9b-heretic-mtp | llama-atomic | MTP draft=3, ctx 131k |
 | qwen3-vl-2b | llama-tom | visión F16 |

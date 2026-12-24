@@ -98,7 +98,7 @@ journalctl --user -u llama-auto-upgrade.service | tail   # last run log
 
 | Model | Engine | Notes |
 |-------|--------|-------|
-| rocinante-x-12b-v1 (active) | llama-cuda | Q4_K_M, KV q4_0, ngl 99 |
+| mn-violet-lotus-12b (active) | llama-cuda | Q4_K_M, KV q8_0, ngl 99, 32k ctx, `chatml` template + per-model `stop` |
 | gemma-4-12b-it-heretic | llama-cuda | mmproj vision, thinking (--jinja) |
 | ornith-1.0-9b-heretic-mtp | llama-atomic | MTP draft=3, 131k ctx |
 | qwen3-vl-2b | llama-tom | vision F16 |

@@ -66,7 +66,7 @@ bench_one(){
     log "RESULT $alias: http=$http wall=${wall}s prompt=$tp gen=$tg tps=$tps ttft=${ttft}ms ok=$ok"
 }
 
-ALL=(rocinante-x-12b-v1 gemma-4-12b-it-heretic qwen3-vl-2b ornith-1.0-9b-heretic-mtp qwen3.6-14b-a3b-fablevibes ternary-bonsai-2-27b ternary-bonsai-2-27b-heretic)
+ALL=(mn-violet-lotus-12b gemma-4-12b-it-heretic qwen3-vl-2b ornith-1.0-9b-heretic-mtp qwen3.6-14b-a3b-fablevibes ternary-bonsai-2-27b ternary-bonsai-2-27b-heretic)
 MODELS=("${@:-${ALL[@]}}")
 
 log "=== llama-bench start ($(date +%F) — targets: ${MODELS[*]}) ==="
@@ -75,7 +75,7 @@ echo "alias,engine,http,tok_prompt,tok_gen,tokens_por_seg,ttft_ms,ok" > "$CSV"
 if [ $# -eq 0 ]; then
     active_id=$(get_active)
     prev_alias=$(find_alias "$active_id")
-    [ -z "$prev_alias" ] && prev_alias="rocinante-x-12b-v1"
+    [ -z "$prev_alias" ] && prev_alias="mn-violet-lotus-12b"
     log "activo actual: $prev_alias (se restaurará al final)"
 fi
 
