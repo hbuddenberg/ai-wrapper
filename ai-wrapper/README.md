@@ -60,6 +60,24 @@ extra = ["--jinja", "--chat-template", "chatml"]
 stop  = ["<|im_end|>", "<|im_start|>", "</s>", "<|im_end", "</im_end>"]
 ```
 
+### Context windows and prompt budgets
+
+Every backend advertises its real context window and adapts to it (`ctxlimits.py`):
+
+- **CLI models** (`cli_providers.toml`): `context_length` / `max_output_tokens`
+  per model, with provider-level `default_context_length` /
+  `default_max_output_tokens` fallbacks. `max_prompt_bytes` stays a transport
+  cap only (agy cuts prompts above ~120-160 KB); beyond the derived inline
+  budget older turns are spilled to files the agent reads, never dropped.
+- **API models** (`api_providers.toml`): window = explicit config, else what
+  the upstream's own `/v1/models` reports (refreshed periodically, each
+  provider's key sent only to that provider), else a conservative default.
+- **Local models**: `ctx_size` from `config.toml`.
+
+A request that clearly cannot fit is rejected up front with HTTP 400
+`context_length_exceeded` (API and local routes) instead of failing opaquely
+upstream. Requests that fit behave exactly as before.
+
 ## Endpoints
 
 | Endpoint | Auth | Description |

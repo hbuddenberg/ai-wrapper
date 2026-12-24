@@ -36,6 +36,7 @@ ENGINE_NETWORK = os.getenv("ENGINE_NETWORK", "nuc-infra_ai-isolated-net")
 GH_USER = os.getenv("GH_USER", "")
 import acp_proxy  # noqa: E402
 import catalog  # noqa: E402
+import ctxlimits  # noqa: E402
 import taxonomy  # noqa: E402
 
 API_KEY = os.getenv("WRAPPER_API_KEY", "")
@@ -261,12 +262,14 @@ def scan_cli_registry() -> dict[str, dict]:
         fallback_binary = str(pdata.get("fallback_binary") or provider_name)
         max_conc = max(1, int(pdata.get("max_concurrency", 2)))
         timeout_s = float(pdata.get("timeout_s", CLI_DEFAULT_TIMEOUT_S))
+        provider_ctx = int(pdata.get("default_context_length") or 128000)
+        provider_out = int(pdata.get("default_max_output_tokens") or 8192)
         models = pdata.get("models", {})
         if not isinstance(models, dict):
             continue
         for model_id, mdata in models.items():
-            ctx_len = int(mdata.get("context_length", 128000)) if isinstance(mdata, dict) else 128000
-            max_out = int(mdata.get("max_output_tokens", 8192)) if isinstance(mdata, dict) else 8192
+            ctx_len = int(mdata.get("context_length", provider_ctx)) if isinstance(mdata, dict) else provider_ctx
+            max_out = int(mdata.get("max_output_tokens", provider_out)) if isinstance(mdata, dict) else provider_out
             default_eff = mdata.get("default_effort") if isinstance(mdata, dict) else None
             supp_eff = bool(mdata.get("supports_effort", False)) if isinstance(mdata, dict) else False
             sup_reason = bool(mdata.get("supports_reasoning", supp_eff or True)) if isinstance(mdata, dict) else True
@@ -294,6 +297,9 @@ def scan_cli_registry() -> dict[str, dict]:
                 "meta": taxonomy.meta_from(mdata, pdata),
             }
     parsed, _cli_redirects = catalog.apply(parsed, providers, _catalog_state)
+    for _entry in parsed.values():  # recomputed after the live catalog: discovered models get their own window's budget
+        _entry["prompt_budget_bytes"] = ctxlimits.prompt_budget_bytes(
+            _entry["context_length"], _entry.get("max_output_tokens", 8192), _entry.get("max_prompt_bytes"))
     _cli_registry = parsed
     _cli_registry_mtime = mtime
     _cli_registry_catalog_version = _catalog_state.version
@@ -303,12 +309,18 @@ def scan_cli_registry() -> dict[str, dict]:
 
 _api_registry: dict[str, dict] = {}
 _api_registry_mtime: float | None = None
+_api_registry_limits_version = -1
+# Real windows learned from each provider's own /v1/models: {provider: {model_id: {context_length, max_output_tokens}}}
+_api_limits: dict[str, dict[str, dict[str, int]]] = {}
+_api_limits_version = 0
+_api_limits_attempted: float | None = None
+API_LIMITS_REFRESH_S = float(os.getenv("API_LIMITS_REFRESH_HOURS", "6")) * 3600
 _api_semaphores: dict[str, asyncio.Semaphore] = {}
 
 
 def scan_api_registry() -> dict[str, dict]:
     """Load API-backed (OpenAI-compatible upstream) models from API_PROVIDERS_FILE with mtime caching."""
-    global _api_registry, _api_registry_mtime
+    global _api_registry, _api_registry_mtime, _api_registry_limits_version
     try:
         mtime = API_PROVIDERS_FILE.stat().st_mtime
     except FileNotFoundError:
@@ -316,7 +328,7 @@ def scan_api_registry() -> dict[str, dict]:
         _api_registry_mtime = None
         return {}
 
-    if _api_registry_mtime == mtime:
+    if _api_registry_mtime == mtime and _api_registry_limits_version == _api_limits_version:
         return _api_registry
 
     try:
@@ -357,14 +369,18 @@ def scan_api_registry() -> dict[str, dict]:
                 continue
             ids[model_id] = ids.get(model_id, 0) + 1
             m = mdata if isinstance(mdata, dict) else {}
+            upstream = _api_limits.get(provider_name, {}).get(model_id, {})
             parsed[model_id] = {
                 "provider": provider_name,
                 "base_url": base_url,
                 "api_key": api_key,
                 "max_concurrency": max_conc,
                 "timeout_s": timeout_s,
-                "context_length": int(m.get("context_length", 200000)),
-                "max_output_tokens": int(m.get("max_output_tokens", 8192)),
+                # explicit config wins; else what the upstream itself reports; else a conservative default
+                "context_length": int(m.get("context_length") or upstream.get("context_length") or 200000),
+                "max_output_tokens": int(m.get("max_output_tokens") or upstream.get("max_output_tokens") or 8192),
+                "context_source": ("config" if m.get("context_length")
+                                   else "upstream" if upstream.get("context_length") else "default"),
                 "supports_reasoning": bool(m.get("supports_reasoning", True)),
                 "supports_reasoning_effort": bool(m.get("supports_reasoning_effort", False)),
                 "supports_tools": bool(m.get("supports_tools", True)),
@@ -378,6 +394,7 @@ def scan_api_registry() -> dict[str, dict]:
 
     _api_registry = parsed
     _api_registry_mtime = mtime
+    _api_registry_limits_version = _api_limits_version
     _api_semaphores.clear()
     return _api_registry
 
@@ -892,6 +909,46 @@ async def refresh_catalog() -> dict:
     return result
 
 
+async def refresh_api_limits() -> dict:
+    """Learn each API provider's real context windows from its /models endpoint.
+
+    The provider's key is sent only to that provider's own base_url. Failures keep the
+    previous values (never blank a known window because of a transient error).
+    """
+    global _api_limits, _api_limits_version, _api_limits_attempted
+    _api_limits_attempted = time.time()
+    try:
+        with API_PROVIDERS_FILE.open("rb") as f:
+            providers = tomllib.load(f).get("providers", {})
+    except Exception as exc:
+        log.warning("API limits refresh skipped, cannot read %s: %s", API_PROVIDERS_FILE, exc)
+        return {"ok": False, "error": str(exc)}
+    learned: dict[str, dict[str, dict[str, int]]] = {}
+    errors: dict[str, str] = {}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+        for name, pdata in providers.items():
+            if not isinstance(pdata, dict):
+                continue
+            base_url = str(pdata.get("base_url") or "").rstrip("/")
+            api_key = str(pdata.get("api_key") or "")
+            if not base_url.startswith(("http://", "https://")) or not api_key:
+                continue
+            try:
+                r = await client.get(base_url + "/models", headers={"Authorization": f"Bearer {api_key}"})
+                r.raise_for_status()
+                learned[name] = ctxlimits.parse_upstream_limits(r.json())
+            except Exception as exc:  # network, HTTP status, bad JSON: keep what we knew
+                errors[name] = f"{type(exc).__name__}: {exc}"
+                log.warning("API limits for provider %r unavailable: %s", name, errors[name])
+                if name in _api_limits:
+                    learned[name] = _api_limits[name]
+    if learned != _api_limits:
+        _api_limits = learned
+        _api_limits_version += 1
+        log.info("API context limits updated: %s", {p: len(m) for p, m in learned.items()})
+    return {"ok": not errors, "errors": errors, "providers": {p: len(m) for p, m in _api_limits.items()}}
+
+
 async def _maintenance_loop() -> None:
     """Housekeeping: remove leftover agent work dirs and keep the model catalog fresh."""
     while True:
@@ -902,6 +959,8 @@ async def _maintenance_loop() -> None:
             due = _catalog_state.attempted_at is None or time.time() - _catalog_state.attempted_at >= CATALOG_REFRESH_S
             if due:
                 await refresh_catalog()
+            if _api_limits_attempted is None or time.time() - _api_limits_attempted >= API_LIMITS_REFRESH_S:
+                await refresh_api_limits()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1109,6 +1168,7 @@ def _build_model_items() -> list[dict]:
                 "reasoning_effort": sup_effort,
             },
             "modalities": ["text", "image"] if has_vision else ["text"],
+            "prompt_budget_bytes": centry.get("prompt_budget_bytes"),
             **taxonomy.classify(model_id, kind="cli", provider=centry["provider"], meta=centry.get("meta")),
         })
     for model_id, aentry in scan_api_registry().items():
@@ -1140,6 +1200,7 @@ def _build_model_items() -> list[dict]:
                 "reasoning_effort": sup_effort,
             },
             "modalities": ["text", "image"] if has_vision else ["text"],
+            "context_source": aentry.get("context_source"),
             **taxonomy.classify(model_id, kind="api", provider=aentry["provider"], meta=aentry.get("meta")),
         })
     return items
@@ -1208,7 +1269,8 @@ def require_admin(request: Request) -> None:
 async def admin_refresh_catalog(request: Request):
     check_auth(request)
     changes = await refresh_catalog()
-    return {**changes, "catalog": _catalog_state.snapshot()}
+    limits = await refresh_api_limits()
+    return {**changes, "catalog": _catalog_state.snapshot(), "api_limits": limits}
 
 
 @app.post("/admin/keys")
@@ -2107,7 +2169,7 @@ async def chat_completions(request: Request):
             use_native_images = cli_registry[alias].get("provider") == "agy"
             built = _build_cli_prompt(
                 body.get("messages", []), tools=tools,
-                max_bytes=cli_registry[alias].get("max_prompt_bytes"),
+                max_bytes=cli_registry[alias].get("prompt_budget_bytes"),
                 native_images=use_native_images,
             )
             if use_native_images:
@@ -2130,11 +2192,17 @@ async def chat_completions(request: Request):
                     p.unlink(missing_ok=True)
         api_registry = scan_api_registry()
         if alias in api_registry:
+            too_big = ctxlimits.check_fits(body, api_registry[alias]["context_length"])
+            if too_big:
+                return JSONResponse(too_big, status_code=400)
             return await _run_api_completion(alias, api_registry[alias], body, request)
         available = list(registry) + list(cli_registry) + list(api_registry)
         raise HTTPException(404, f"Unknown model {alias!r}. Available: {available}")
 
     client_set_limit = any(body.get(k) is not None for k in _GENERATION_LIMIT_KEYS)
+    # Preflight counts only the output the CLIENT asked for: the wrapper's own defaults
+    # (DEFAULT_MAX_TOKENS, effort budgets) must not turn a request that fits into a 400.
+    client_out = ctxlimits.requested_output_tokens(body)
     _inject_default_max_tokens(body, alias, registry[alias])
     _normalize_gguf_reasoning(body)
     model_args = registry[alias].get("args", {})
@@ -2170,6 +2238,13 @@ async def chat_completions(request: Request):
     if model_stops:
         merged = body["stop"] if isinstance(body["stop"], list) else [body["stop"]]
         body["stop"] = merged + [s for s in model_stops if s not in merged]
+
+    local_ctx = int(model_args.get("ctx_size") or 0)
+    if local_ctx:
+        too_big = ctxlimits.check_fits(
+            {"messages": body.get("messages"), "tools": body.get("tools"), "max_tokens": client_out}, local_ctx)
+        if too_big:
+            return JSONResponse(too_big, status_code=400)
 
     # Swap (if needed) and register this request as in-flight, atomically
     await acquire_engine(alias, registry[alias])
