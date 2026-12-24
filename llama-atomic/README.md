@@ -1,10 +1,10 @@
-# llama-atomic — Speculative Decoding Engine
+# llama-atomic — Atomic Engine (memory-budgeted fork)
 
 CUDA build pipeline for the speculative-decoding llama.cpp fork, targeting Compute Capability 8.6 (RTX 3060).
 
 ## What it does
 
-Builds `llama-server` from [`AtomicBot-ai/atomic-llama-cpp-turboquant`](https://github.com/AtomicBot-ai/atomic-llama-cpp-turboquant) — a fork that supports speculative decoding: a small draft model generates token candidates in batches, and the large model verifies them in a single forward pass. This delivers **1.5–2.5× throughput** with no quality loss (verification is exact).
+Builds `llama-server` from [`AtomicBot-ai/atomic-llama-cpp-turboquant`](https://github.com/AtomicBot-ai/atomic-llama-cpp-turboquant) (`engine-development` branch) — the **Atomic Engine** fork: memory-budgeted inference with SSD expert streaming for MoE models and speculative decoding support. Built with `-DBUILD_SHARED_LIBS=OFF` (static) as required by this fork; shared builds fail to link the `ggml_backend_window_batch_*` symbols.
 
 ## Default model profile: `qwen-32b-speed`
 
