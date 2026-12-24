@@ -15,6 +15,9 @@ ENV LIBRARY_PATH=/usr/local/cuda/lib64/stubs
 
 ARG BEL_REF=2e978aafe3319ac1bcd1f229f055f7f6fd884932
 COPY extract_flags.py /tmp/extract_flags.py
+RUN git clone --quiet https://github.com/zellige-ai/basinkv /basinkv \
+    && git -C /basinkv checkout --quiet b57cbb9e32d259c71356d2ab4ae47db08f2a8854 \
+    && test -f /basinkv/LICENSE
 WORKDIR /src
 RUN git init -q . \
     && git remote add origin https://github.com/Betelgeuse-AI/Betelgeuse.git \
@@ -26,6 +29,7 @@ RUN cmake -B build -DCMAKE_BUILD_TYPE=Release \
     -DGGML_CUDA=ON -DGGML_CUDA_FA=ON -DGGML_CUDA_GRAPHS=ON \
     -DGGML_CUDA_ARCHITECTURES=86 -DCMAKE_CUDA_ARCHITECTURES=86 \
     -DGGML_CUDA_CCCL_VERSION=v3.3.4 \
+    -DBEL_GLIMMER_BASINKV=/basinkv \
     -DGGML_NATIVE=OFF \
     -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
