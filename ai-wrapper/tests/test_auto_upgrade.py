@@ -218,17 +218,71 @@ def test_deferred_recreate_completes_even_if_second_run_pull_fails(tmp_path):
     assert s2["containers"]["ai-wrapper"] == v2
 
 
-def test_missing_wrapper_container_is_a_safe_noop(tmp_path):
-    v1 = "a" * 64
-    v2 = "b" * 64
-    base = _base_state(wrapper_local=v1, wrapper_remote=v2, wrapper_running=v1, engine_loaded=False)
+def _missing_container_state(*, wrapper_remote: str, engine_loaded: bool) -> dict:
+    base = _base_state(wrapper_local="a" * 64, wrapper_remote=wrapper_remote, wrapper_running="a" * 64,
+                       engine_loaded=engine_loaded)
     base["containers"] = {}
-    base["running"] = []
-    state_file, env = _setup_harness(tmp_path, base)
+    base["running"] = ["llama-engine"] if engine_loaded else []
+    return base
+
+
+def test_missing_wrapper_container_is_created_when_image_changed_and_no_engine(tmp_path):
+    state_file, env = _setup_harness(tmp_path, _missing_container_state(wrapper_remote="b" * 64, engine_loaded=False))
 
     res = subprocess.run(["bash", str(SCRIPT_PATH)], env=env, capture_output=True, text=True, check=False)
     assert res.returncode == 0
     assert res.stderr == ""
+    assert "ai-wrapper: recreado y saludable" in res.stdout
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert len(state["compose_calls"]) == 1
+    assert state["compose_calls"][0]["args"] == ["up", "-d", "--force-recreate", "--no-deps", "ai-wrapper"]
+    assert state["containers"]["ai-wrapper"] == "b" * 64
+
+
+def test_missing_wrapper_container_defers_when_image_changed_and_engine_loaded(tmp_path):
+    state_file, env = _setup_harness(tmp_path, _missing_container_state(wrapper_remote="b" * 64, engine_loaded=True))
+
+    res = subprocess.run(["bash", str(SCRIPT_PATH)], env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 0
+    assert res.stderr == ""
+    assert "ai-wrapper: imagen nueva PERO hay un engine cargado — recreación diferida" in res.stdout
     state = json.loads(state_file.read_text(encoding="utf-8"))
     assert state["compose_calls"] == []
+    assert "ai-wrapper" not in state["containers"]
 
+
+def test_missing_wrapper_container_is_a_noop_when_image_unchanged(tmp_path):
+    state_file, env = _setup_harness(tmp_path, _missing_container_state(wrapper_remote="a" * 64, engine_loaded=False))
+
+    res = subprocess.run(["bash", str(SCRIPT_PATH)], env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 0
+    assert res.stderr == ""
+    assert "recreación" not in res.stdout and "recreado" not in res.stdout
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state["compose_calls"] == []
+    assert "ai-wrapper" not in state["containers"]
+
+
+def test_offline_all_pulls_fail_still_recreates_stale_wrapper(tmp_path):
+    v1, v2 = "a" * 64, "b" * 64
+    base = _base_state(wrapper_local=v2, wrapper_remote=v2, wrapper_running=v1, engine_loaded=False)
+    base["fail_pulls"] = list(ALL_IMAGES)
+    state_file, env = _setup_harness(tmp_path, base)
+    res = subprocess.run(["bash", str(SCRIPT_PATH)], env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 0
+    assert res.stdout.count("WARN: pull") == len(ALL_IMAGES)
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert len(state["compose_calls"]) == 1
+    assert state["containers"]["ai-wrapper"] == v2
+
+
+def test_up_to_date_wrapper_is_idempotent_across_runs(tmp_path):
+    v1, v2 = "a" * 64, "b" * 64
+    state_file, env = _setup_harness(
+        tmp_path, _base_state(wrapper_local=v1, wrapper_remote=v2, wrapper_running=v1, engine_loaded=False))
+    for _ in range(2):
+        res = subprocess.run(["bash", str(SCRIPT_PATH)], env=env, capture_output=True, text=True, check=False)
+        assert res.returncode == 0
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert len(state["compose_calls"]) == 1
+    assert state["containers"]["ai-wrapper"] == v2

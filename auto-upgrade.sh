@@ -26,6 +26,7 @@ IMAGES=(
     ghcr.io/hbuddenberg/llama-moe:latest
 )
 
+wrapper_pulled_new=0
 for img in "${IMAGES[@]}"; do
     old=$(podman image inspect --format '{{.Id}}' "$img" 2>/dev/null || true)
     if ! podman pull -q "$img" >>"$LOG" 2>&1; then
@@ -38,13 +39,25 @@ for img in "${IMAGES[@]}"; do
     else
         log "$img: actualizada"
     fi
+    if [ "$img" = "$WRAPPER_IMG" ] && [ "$old" != "$new" ]; then
+        wrapper_pulled_new=1
+    fi
 done
 
-# --- Recreate ai-wrapper whenever its running container lags the local latest image
-#     (covers both fresh pulls and recreations deferred while an engine was loaded) ---
+# --- Recreate ai-wrapper whenever its container lags the local latest image
+#     (covers both fresh pulls and recreations deferred while an engine was loaded).
+#     If the container is missing/uninspectable, fall back to "image changed in this run". ---
 target_wrapper_id=$(podman image inspect --format '{{.Id}}' "$WRAPPER_IMG" 2>/dev/null || true)
 running_wrapper_id=$(podman container inspect --format '{{.Image}}' ai-wrapper 2>/dev/null || true)
-if [ -n "$target_wrapper_id" ] && [ -n "$running_wrapper_id" ] && [ "$target_wrapper_id" != "$running_wrapper_id" ]; then
+need_recreate=0
+if [ -n "$target_wrapper_id" ]; then
+    if [ -n "$running_wrapper_id" ]; then
+        [ "$target_wrapper_id" != "$running_wrapper_id" ] && need_recreate=1
+    else
+        need_recreate=$wrapper_pulled_new
+    fi
+fi
+if [ "$need_recreate" = 1 ]; then
     if podman ps --format '{{.Names}}' | grep -qx 'llama-engine'; then
         log "ai-wrapper: imagen nueva PERO hay un engine cargado — recreación diferida"
     elif (cd "$INFRA_DIR" && podman-compose up -d --force-recreate --no-deps ai-wrapper >>"$LOG" 2>&1); then
