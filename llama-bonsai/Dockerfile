@@ -11,7 +11,7 @@ RUN ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/li
 ENV LIBRARY_PATH=/usr/local/cuda/lib64/stubs
 # Pinned to a commit SHA on the fork's 'prism' branch for reproducible builds
 # (do NOT build the stale prism-v6 line). Override via --build-arg SOURCE_REF.
-ARG SOURCE_REF=6447906bf96c1a023980d3453fb59daa6af3bb23
+ARG SOURCE_REF=d9963a723f05424ff5608f6484d07d3b9f70c1c1
 COPY ui.stub.h /tmp/ui.stub.h
 COPY extract_flags.py /tmp/extract_flags.py
 WORKDIR /src
