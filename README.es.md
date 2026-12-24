@@ -4,7 +4,7 @@ App de IA auto-alojada con aceleración GPU para un host uCore headless
 (Fedora CoreOS + Podman CDI) con eGPU NVIDIA RTX 3060 12 GB. Expone un
 único endpoint compatible con OpenAI con builds deterministas, gestión de
 engine por ranura única (`llama-switch`), benchmark (`llama-bench`) y
-auto-upgrade semanal con timer systemd.
+auto-upgrade diario con timer systemd.
 
 [Readme in English](README.md)
 
@@ -68,10 +68,10 @@ llama-bench ternary-bonsai-2-27b           # un solo modelo (queda activo)
   reasoning_content — incluye modelos thinking).
 - Resultados: `~/llama-cpp/bench-results.csv` y `~/llama-cpp/bench-results.log`.
 
-### `auto-upgrade.sh` — refresh semanal de imágenes (timer systemd)
+### `auto-upgrade.sh` — refresh diario de imágenes (timer systemd)
 
 ```bash
-systemctl --user list-timers llama-auto-upgrade.timer   # próxima corrida (dom 05:00)
+systemctl --user list-timers llama-auto-upgrade.timer   # próxima corrida (diario 03:00)
 ~/llama-cpp/auto-upgrade.log                             # historial
 ```
 
@@ -82,6 +82,9 @@ systemctl --user list-timers llama-auto-upgrade.timer   # próxima corrida (dom 
 - Recrea el contenedor ai-wrapper solo si cambió su propia imagen, diferido
   mientras haya un engine cargado.
 - `Persistent=true` recupera corridas perdidas si la máquina estuvo apagada.
+- Corre a diario a las 03:00 (hasta 15 min de retraso aleatorio); las
+  imágenes sin cambios se omiten (solo se revisa el digest), así que una
+  corrida diaria es barata.
 
 ---
 

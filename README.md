@@ -4,7 +4,7 @@ A self-hosted, GPU-accelerated AI appliance for a headless uCore host
 (Fedora CoreOS + Podman CDI) with an NVIDIA RTX 3060 12 GB eGPU.
 Exposes a single OpenAI-compatible endpoint with deterministic builds,
 single-slot engine management (`llama-switch`), benchmarking
-(`llama-bench`), and a weekly auto-upgrade timer.
+(`llama-bench`), and a daily auto-upgrade timer.
 
 [README en español](README.es.md)
 
@@ -77,10 +77,10 @@ llama-bench ternary-bonsai-2-27b           # single model (left active)
 - Results: `~/llama-cpp/bench-results.csv` (header row per run) and
   `~/llama-cpp/bench-results.log`.
 
-### `auto-upgrade.sh` — weekly image refresh (systemd timer)
+### `auto-upgrade.sh` — daily image refresh (systemd timer)
 
 ```bash
-systemctl --user list-timers llama-auto-upgrade.timer   # next run (Sun 05:00)
+systemctl --user list-timers llama-auto-upgrade.timer   # next run (daily 03:00)
 journalctl --user -u llama-auto-upgrade.service | tail   # last run log
 ~/llama-cpp/auto-upgrade.log                             # upgrade history
 ```
@@ -93,6 +93,8 @@ journalctl --user -u llama-auto-upgrade.service | tail   # last run log
   changed, deferred while any engine is loaded.
 - Unit files: `~/.config/systemd/user/llama-auto-upgrade.{service,timer}`
   (`Persistent=true` catches missed runs while powered off).
+- Runs daily at 03:00 (up to 15 min random delay); unchanged images are
+  skipped (only the digest is checked), so a daily run is cheap.
 
 ---
 

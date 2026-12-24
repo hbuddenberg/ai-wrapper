@@ -1,5 +1,5 @@
 #!/bin/bash
-# auto-upgrade: refresh the appliance's ghcr images (weekly, via llama-auto-upgrade.timer).
+# auto-upgrade: refresh the appliance's ghcr images (daily 03:00, via llama-auto-upgrade.timer).
 #
 # Current architecture (2026-12): SOURCE_REF bumps are done by the CI bot in the repo;
 # engine images are built in CI and engines are launched ON DEMAND by ai-wrapper from
