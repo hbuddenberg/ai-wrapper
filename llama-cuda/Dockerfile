@@ -22,7 +22,7 @@ RUN git init -q . \
     && cp /tmp/ui.stub.h tools/server/ui.h
 # API-only: -DLLAMA_BUILD_UI=OFF source guard + sed above drops 'llama-ui' link.
 # -DGGML_NATIVE=OFF: portable baseline (CI runners have AVX512, NUC i3-8109U doesn't).
-RUN cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_NATIVE=OFF -DLLAMA_BUILD_UI=OFF \
+RUN cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_NATIVE=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
     -DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64/stubs \
     && cmake --build build --config Release --target llama-server -j"$(nproc)" \
     && LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs /src/build/bin/llama-server --help 2>/dev/null | python3 /tmp/extract_flags.py /etc/llama-engine/flags.toml

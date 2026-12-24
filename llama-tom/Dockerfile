@@ -26,7 +26,7 @@ RUN git init -q . \
 # API-only: drop the embedded Web UI (-DLLAMA_BUILD_UI=OFF source guard + sed to
 # remove the unconditional 'llama-ui' link in tools/server/CMakeLists.txt). Avoids
 # the non-deterministic HuggingFace UI-asset download at build time.
-RUN cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_NATIVE=OFF -DLLAMA_BUILD_UI=OFF \
+RUN cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_NATIVE=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
     -DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64/stubs \
     && cmake --build build --config Release --target llama-server -j"$(nproc)"
 

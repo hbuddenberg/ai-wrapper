@@ -25,7 +25,7 @@ RUN git init -q . \
 # an AVX512-enabled binary SIGILLs on load. Portable baseline + runtime dispatch.
 # API-only: drop the embedded Web UI (-DLLAMA_BUILD_UI=OFF source guard + sed to
 # remove the unconditional 'llama-ui' link in tools/server/CMakeLists.txt).
-RUN cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_NATIVE=OFF -DLLAMA_BUILD_UI=OFF \
+RUN cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_NATIVE=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
     -DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64/stubs \
     && cmake --build build --config Release --target llama-server -j"$(nproc)" \
     && LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs /src/build/bin/llama-server --help 2>/dev/null | python3 /tmp/extract_flags.py /etc/llama-engine/flags.toml
