@@ -114,6 +114,8 @@ PYEOF
         EXEC="$EXEC --api-key $(cat ~/llama-cpp/api-key)"
     fi
     cp "$UNIT" "$UNIT.bak"
+    # Join the isolated network so ai-wrapper can reach the quadlet engine by name.
+    grep -q "^Network=" "$UNIT" || sed -i "s|^\[Container\]|\[Container\]\nNetwork=nuc-infra_ai-isolated-net|" "$UNIT"
     python3 - "$UNIT" "$ENGINE" "$alias" "$EXEC" <<'PYUPD'
 import sys
 unit, engine, alias, exec_line = sys.argv[1:5]
