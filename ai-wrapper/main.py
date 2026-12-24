@@ -135,7 +135,8 @@ _ARGS_ALLOWLIST = {"ctx_size", "n_gpu_layers", "flash_attn", "draft_model",
                    "draft_max", "draft_min", "load_timeout", "mmproj", "extra",
                    "default_max_tokens", "supports_reasoning",
                    "supports_reasoning_effort", "supports_tools",
-                   "max_concurrency", "max_queue"}
+                   "max_concurrency", "max_queue",
+                   "reasoning_effort_passthrough"}
 # Regex for extra items: --flag[=value] or bare value
 _EXTRA_FLAG_RE = re.compile(r'^--[A-Za-z0-9][A-Za-z0-9_.:=-]*$')
 _EXTRA_BARE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:=-]*$')
@@ -589,7 +590,7 @@ def scan_registry() -> dict[str, dict]:
 _WRAPPER_ONLY_ARGS = {
     "load_timeout", "default_max_tokens",
     "supports_reasoning", "supports_reasoning_effort", "supports_tools",
-    "max_concurrency", "max_queue",
+    "max_concurrency", "max_queue", "reasoning_effort_passthrough",
 }  # accepted in config.toml, never a llama-server flag
 
 
@@ -1287,7 +1288,7 @@ def _normalize_effort(value) -> str | None:
     return eff if eff in EFFORT_BUDGETS else None
 
 
-def _apply_local_effort(body: dict, client_set_limit: bool, supports_reasoning_effort: bool = True) -> None:
+def _apply_local_effort(body: dict, client_set_limit: bool, supports_reasoning_effort: bool = True, pass_reasoning_effort: bool = False) -> None:
     """Translate reasoning_effort/effort into llama-server's thinking_budget_tokens.
     An explicit thinking_budget_tokens from the client always wins. When the client
     did not set a generation limit, max_tokens is widened so thinking cannot
@@ -1300,8 +1301,9 @@ def _apply_local_effort(body: dict, client_set_limit: bool, supports_reasoning_e
         log.warning("Ignoring unknown reasoning effort %r", raw)
     if eff is None:
         eff = _normalize_effort(LOCAL_DEFAULT_EFFORT) or "medium"
-    if supports_reasoning_effort and eff in ("low", "medium", "high"):
-        body["reasoning_effort"] = eff  # templates that understand it (e.g. gpt-oss)
+    passthrough_levels = ("none", "low", "medium", "high", "xhigh") if pass_reasoning_effort else ("low", "medium", "high")
+    if supports_reasoning_effort and eff in passthrough_levels:
+        body["reasoning_effort"] = eff  # templates that understand it (e.g. gpt-oss, Muse Glimmer)
     else:
         body.pop("reasoning_effort", None)
 
@@ -2130,7 +2132,8 @@ async def chat_completions(request: Request):
     _normalize_gguf_reasoning(body)
     model_args = registry[alias].get("args", {})
     if model_args.get("supports_reasoning", True):
-        _apply_local_effort(body, client_set_limit, bool(model_args.get("supports_reasoning_effort", True)))
+        _apply_local_effort(body, client_set_limit, bool(model_args.get("supports_reasoning_effort", True)),
+                            bool(model_args.get("reasoning_effort_passthrough", False)))
     else:
         for k in ("reasoning_effort", "effort", "thinking_budget_tokens"):
             body.pop(k, None)

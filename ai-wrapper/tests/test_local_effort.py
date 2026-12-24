@@ -68,3 +68,12 @@ def test_engine_without_reasoning_effort_support_omits_template_field():
     _apply_local_effort(body, client_set_limit=False, supports_reasoning_effort=False)
     assert "reasoning_effort" not in body
     assert body["thinking_budget_tokens"] == 2048
+
+
+def test_reasoning_effort_passthrough_keeps_none_and_xhigh():
+    body = {"reasoning_effort": "none"}
+    _apply_local_effort(body, client_set_limit=True, supports_reasoning_effort=True, pass_reasoning_effort=True)
+    assert body["reasoning_effort"] == "none"
+    body = {"reasoning_effort": "xhigh"}
+    _apply_local_effort(body, client_set_limit=True, supports_reasoning_effort=True, pass_reasoning_effort=True)
+    assert body["reasoning_effort"] == "xhigh"
