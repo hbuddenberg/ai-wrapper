@@ -68,16 +68,19 @@ llama-bench ternary-bonsai-2-27b           # un solo modelo (queda activo)
   reasoning_content — incluye modelos thinking).
 - Resultados: `~/llama-cpp/bench-results.csv` y `~/llama-cpp/bench-results.log`.
 
-### `auto-upgrade.sh` — rebuild semanal (timer systemd)
+### `auto-upgrade.sh` — refresh semanal de imágenes (timer systemd)
 
 ```bash
 systemctl --user list-timers llama-auto-upgrade.timer   # próxima corrida (dom 05:00)
 ~/llama-cpp/auto-upgrade.log                             # historial
 ```
 
-- Resuelve los HEADs frescos de los 4 repos vía API de GitHub, patchea los
-  pins `ARG SOURCE_REF`, recompila solo lo que cambió y reinicia el engine
-  **solo si está idle**. Si un build falla, restaura el Dockerfile previo.
+- CI publica cada imagen (`latest`); el script solo las baja. Los engines
+  toman la imagen nueva en el próximo swap on-demand — nunca se toca un
+  engine ocupado, y no hay builds locales ni ediciones de Dockerfile (los
+  pins `SOURCE_REF` son del bot de CI).
+- Recrea el contenedor ai-wrapper solo si cambió su propia imagen, diferido
+  mientras haya un engine cargado.
 - `Persistent=true` recupera corridas perdidas si la máquina estuvo apagada.
 
 ---

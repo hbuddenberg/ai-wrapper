@@ -77,7 +77,7 @@ llama-bench ternary-bonsai-2-27b           # single model (left active)
 - Results: `~/llama-cpp/bench-results.csv` (header row per run) and
   `~/llama-cpp/bench-results.log`.
 
-### `auto-upgrade.sh` — weekly engine rebuild (systemd timer)
+### `auto-upgrade.sh` — weekly image refresh (systemd timer)
 
 ```bash
 systemctl --user list-timers llama-auto-upgrade.timer   # next run (Sun 05:00)
@@ -85,10 +85,12 @@ journalctl --user -u llama-auto-upgrade.service | tail   # last run log
 ~/llama-cpp/auto-upgrade.log                             # upgrade history
 ```
 
-- Resolves fresh HEADs of the 4 engine repos via GitHub API, patches the
-  `ARG SOURCE_REF` pins in each Dockerfile, rebuilds only what changed,
-  then restarts the engine **only if idle** (health check). Failed builds
-  restore the previous Dockerfile.
+- CI builds and publishes every image (`latest`); this script just pulls
+  them. Engine changes apply on the next on-demand swap — a busy engine is
+  never touched, and there are no local builds or Dockerfile edits (the CI
+  bot owns the `SOURCE_REF` pins).
+- Recreates the always-on ai-wrapper container only when its own image
+  changed, deferred while any engine is loaded.
 - Unit files: `~/.config/systemd/user/llama-auto-upgrade.{service,timer}`
   (`Persistent=true` catches missed runs while powered off).
 

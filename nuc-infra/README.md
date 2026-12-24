@@ -52,3 +52,18 @@ To make the tailscale serve/funnel mapping persistent across reboots on uCore,
 
 MongoDB is capped via `--wiredTigerCacheSizeGB 0.25`; engines do not run at
 idle. Total infra target: < 1.2GB RAM.
+
+## Note: LibreChat model-list hook (removed 2026-12)
+
+The `nuc-model-hook` timer and its scripts (`model-hook.sh`,
+`auto_discover_models.*`, `model-watcher.sh`, `add-model.sh`) used to
+regenerate `nuc-infra/config/librechat.yaml` from the models directory and
+restart LibreChat. They were removed: LibreChat is not deployed on the
+appliance anymore, the scripts hardcoded host paths, and their generated
+config renamed `WRAPPER_API_KEY` to `WRAPI_KEY`, which breaks every
+documented consumer. The authoritative model list is ai-wrapper's
+`GET /v1/models`; `ai-wrapper/scripts/sync_models.py` (timer
+`ai-wrapper-model-sync.timer`) propagates it to Gentle Shell and Hermes.
+If LibreChat ever comes back, regenerate `librechat.yaml` from that
+endpoint instead of restoring the old scripts (archived under
+`~/llama-cpp-local-backup-20261224/host-leftovers/`).
