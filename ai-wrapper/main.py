@@ -136,15 +136,23 @@ _ARGS_ALLOWLIST = {"ctx_size", "n_gpu_layers", "flash_attn", "draft_model",
 # Regex for extra items: --flag[=value] or bare value
 _EXTRA_FLAG_RE = re.compile(r'^--[A-Za-z0-9][A-Za-z0-9_.:=-]*$')
 _EXTRA_BARE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:=-]*$')
+# Model-relative container path (e.g. extra GGUF shards passed via --ple)
+_EXTRA_MODEL_PATH_RE = re.compile(r'^/models/[A-Za-z0-9][A-Za-z0-9._/-]*$')
+# Tensor override pattern value (e.g. -ot 'blk\.25\.ffn_(up|down)_exps\.weight=CPU')
+_EXTRA_TENSOR_PATTERN_RE = re.compile(r'^[A-Za-z0-9_.\\=,()|\-]+$')
 
 
 def _is_safe_extra_value(item: str) -> bool:
-    """Bare identifier, or a valid JSON literal (kwargs-style flags like --chat-template-kwargs).
+    """Bare identifier, a safe /models/ path, a tensor override pattern, or a JSON literal.
 
     Values are shlex-quoted downstream, so JSON braces/quotes are injection-safe;
     validation exists to keep accidental garbage out of the engine command line.
     """
     if _EXTRA_BARE_RE.match(item):
+        return True
+    if item.startswith("/"):
+        return bool(_EXTRA_MODEL_PATH_RE.match(item)) and ".." not in item
+    if _EXTRA_TENSOR_PATTERN_RE.match(item):
         return True
     try:
         parsed = json.loads(item)

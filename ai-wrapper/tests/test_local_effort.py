@@ -61,3 +61,10 @@ def test_unknown_effort_falls_back_to_default():
     _apply_local_effort(body, client_set_limit=True)
     assert body["thinking_budget_tokens"] == 2048
     assert body["reasoning_effort"] == "medium"
+
+
+def test_engine_without_reasoning_effort_support_omits_template_field():
+    body = {}
+    _apply_local_effort(body, client_set_limit=False, supports_reasoning_effort=False)
+    assert "reasoning_effort" not in body
+    assert body["thinking_budget_tokens"] == 2048

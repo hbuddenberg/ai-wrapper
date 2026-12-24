@@ -2,7 +2,7 @@
 # llama-switch — gestor del engine único (un modelo en VRAM a la vez).
 #
 #   llama-switch --list                      lista modelos + engine, marca el activo
-#   llama-switch --set <alias> [engine]      cambia de modelo (engine opcional: tom/atomic/bonsai/cuda)
+#   llama-switch --set <alias> [engine]      cambia de modelo (engine opcional: tom/atomic/bonsai/cuda/bel)
 #   llama-switch --set <alias> cuda          cambia Y persiste el engine en config.toml
 #
 # Si el motor está ocupado, difiere sin tocar nada.
@@ -26,14 +26,15 @@ short2full() {
         atomic) echo llama-atomic ;;
         bonsai) echo llama-bonsai ;;
         cuda)   echo llama-cuda ;;
-        llama-tom|llama-atomic|llama-bonsai|llama-cuda) echo "$1" ;;
+        bel|betelgeuse) echo llama-betelgeuse ;;
+        llama-tom|llama-atomic|llama-bonsai|llama-cuda|llama-betelgeuse) echo "$1" ;;
         *) echo "" ;;
     esac
 }
 
 # --- --list ---
 if [ "${1:-}" = "--list" ]; then
-    active=$(curl -s --max-time 5 "$ENGINE_URL/v1/models" 2>/dev/null | python3 -c "
+    active=$( (curl -s --max-time 5 "$ENGINE_URL/v1/models" 2>/dev/null || true) | python3 -c "
 import sys, json
 try: print(json.load(sys.stdin)['data'][0]['id'])
 except: print('?')" 2>/dev/null)
@@ -43,7 +44,7 @@ except: print('?')" 2>/dev/null)
         [ -f "$cfg" ] || continue
         eng=$(grep -oP '^engine\s*=\s*"\K[^"]+' "$cfg")
         mark="  "
-        [[ "$active" == *"$a"* ]] && mark="> "
+        if [[ "$active" == *"$a"* ]]; then mark="> "; fi
         echo "$mark$a  ($eng)"
     done | sort
     echo ""
@@ -68,7 +69,7 @@ if [ "${1:-}" = "--set" ] || [ "${2:-}" = "--set" ]; then
     cfg_engine=$(grep -oP '^engine\s*=\s*"\K[^"]+' "$dir/config.toml")
     if [ -n "$override" ]; then
         ENGINE=$(short2full "$override")
-        [ -z "$ENGINE" ] && { echo "ERROR: engine inválido '$override' (usá tom/atomic/bonsai/cuda)"; exit 1; }
+        [ -z "$ENGINE" ] && { echo "ERROR: engine inválido '$override' (usá tom/atomic/bonsai/cuda/bel)"; exit 1; }
         if [ "$ENGINE" != "$cfg_engine" ]; then
             sed -i "s|^engine\s*=.*|engine = \"$ENGINE\"|" "$dir/config.toml"
             echo "config.toml actualizado: $cfg_engine → $ENGINE (persistente)"
@@ -113,11 +114,28 @@ PYEOF
         EXEC="$EXEC --api-key $(cat ~/llama-cpp/api-key)"
     fi
     cp "$UNIT" "$UNIT.bak"
-    sed -i "s|^Image=.*|Image=ghcr.io/hbuddenberg/$ENGINE:latest|" "$UNIT"
-    sed -i "s|^Exec=.*|Exec=$EXEC|" "$UNIT"
-    sed -i "s|^Description=.*|Description=llama.cpp server ($alias, engine $ENGINE)|" "$UNIT"
+    python3 - "$UNIT" "$ENGINE" "$alias" "$EXEC" <<'PYUPD'
+import sys
+unit, engine, alias, exec_line = sys.argv[1:5]
+path = __import__('pathlib').Path(unit)
+lines = path.read_text().splitlines()
+out = []
+for line in lines:
+    if line.startswith('Image='):
+        line = f'Image=ghcr.io/hbuddenberg/{engine}:latest'
+    elif line.startswith('Exec='):
+        line = f'Exec={exec_line}'
+    elif line.startswith('Description='):
+        line = f'Description=llama.cpp server ({alias}, engine {engine})'
+    out.append(line)
+path.write_text('\n'.join(out) + '\n')
+PYUPD
 
+    # ai-wrapper may own a container with the same name; release it first so
+    # the systemd quadlet can start its own container on port 5123.
+    podman rm -f llama-engine >/dev/null 2>&1 || true
     systemctl --user daemon-reload
+    systemctl --user reset-failed llama-engine.service 2>/dev/null || true
     systemctl --user restart llama-engine.service
     sleep 3
     state=$(systemctl --user is-active llama-engine.service)

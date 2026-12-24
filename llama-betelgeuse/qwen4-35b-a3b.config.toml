@@ -1,0 +1,49 @@
+[model]
+alias  = "qwen4-35b-a3b"
+engine = "llama-betelgeuse"
+file   = "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+
+[args]
+ctx_size     = 16384
+n_gpu_layers = 99
+flash_attn   = true
+load_timeout = 900
+default_max_tokens = 4096
+supports_reasoning = true
+supports_reasoning_effort = false
+supports_tools = true
+extra        = [
+  # Betelgeuse Qwen4 FAST profile (BasinKV host-backed NVFP4 KV) for the
+  # source-built engine with tiled QSA support; adapted to 15.5 GiB RAM and
+  # i3-8109U (4 threads), RTX 3060 12 GiB.
+  "--metrics",
+  "--ple", "/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+  "--batch-size", "512",
+  "--ubatch-size", "512",
+  "--parallel", "1",
+  "--cache-type-k", "nvfp4",
+  "--cache-type-v", "nvfp4",
+  "--kv-host-mib", "256",
+  "--load-mode", "none",
+  "--lazy-mode", "on",
+  "--cache-ram", "0",
+  "--no-warmup",
+  "--fit", "off",
+  "--n-cpu-moe", "25",
+  "--override-tensor", "blk.25.ffn_(up|down)_exps.weight=CPU,per_layer_token_embd.weight=CPU",
+  "--moe-cache-mib", "2400",
+  "--moe-cache-cpu-share", "0",
+  "--threads", "4",
+  # DFlash2 speculative draft (sequential verification; batched was slower here)
+  "--spec-type", "draft-dflash2",
+  "--model-draft", "/models/qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-MXFP4.gguf",
+  "--spec-draft-ngl", "99",
+  "--cache-type-k-draft", "bf16",
+  "--cache-type-v-draft", "bf16",
+  "--spec-draft-n-ubatch", "64",
+  "--spec-draft-n-max", "7",
+  "--spec-draft-n-min", "1",
+  "--spec-draft-p-min", "0",
+  "--spec-draft-adaptive",
+  "--cuda-graph-min-free-mib", "96"
+]

@@ -96,7 +96,7 @@ services:
       - MODELS_HOST_DIR=${MODELS_HOST_DIR}
       - ENGINE_NETWORK=nuc-infra_ai-isolated-net
       - GH_USER=${GH_USER}
-      - ENGINE_PORTS=llama-cuda:5121,llama-atomic:5122,llama-tom:5123
+      - ENGINE_PORTS=llama-cuda:5121,llama-atomic:5122,llama-tom:5123,llama-betelgeuse:5124
       - WRAPPER_MODE=${WRAPPER_MODE:-dynamic}
       - DEFAULT_MODEL=${DEFAULT_MODEL:-}
     volumes:
