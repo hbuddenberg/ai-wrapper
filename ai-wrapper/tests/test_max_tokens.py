@@ -142,7 +142,7 @@ def test_streaming_request_receives_same_injection(monkeypatch):
 
     captured = {}
 
-    def fake_stream_upstream(url, body, request):
+    def fake_stream_upstream(url, body, request, alias=None):
         captured["body"] = body
 
         async def gen():
