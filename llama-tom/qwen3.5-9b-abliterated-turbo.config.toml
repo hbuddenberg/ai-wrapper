@@ -1,0 +1,31 @@
+[model]
+alias  = "qwen3.5-9b-abliterated-turbo"
+engine = "llama-tom"
+file   = "model.gguf"
+
+[args]
+ctx_size     = 131072
+n_gpu_layers = 99
+flash_attn   = true
+load_timeout = 120
+default_max_tokens = 8192
+supports_reasoning = false
+supports_reasoning_effort = false
+supports_tools = true
+mmproj       = "mmproj.gguf"
+extra        = [
+  # TurboQuant 3-bit KV cache (llama-tom): q8_0 K + turbo3 V (~5x smaller KV)
+  "--metrics",
+  "--cache-type-k", "q8_0",
+  "--cache-type-v", "turbo3",
+  "--batch-size", "2048",
+  "--ubatch-size", "512",
+  "--chat-template-kwargs", "{\"enable_thinking\": false}",
+  "--jinja",
+  "--temp", "0.7",
+  "--top-p", "0.8",
+  "--top-k", "20",
+  "--min-p", "0.0",
+  "--presence-penalty", "1.5",
+  "--repeat-penalty", "1.0"
+]

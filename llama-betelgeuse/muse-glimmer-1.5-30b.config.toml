@@ -1,0 +1,21 @@
+[model]
+alias  = "muse-glimmer-1.5-30b"
+engine = "llama-betelgeuse"
+file   = "Muse-Glimmer-1.5-30B-FQ4-G256.gguf"
+
+[args]
+ctx_size     = 262144
+load_timeout = 300
+default_max_tokens = 8192
+supports_reasoning = true
+supports_reasoning_effort = true
+reasoning_effort_passthrough = true
+supports_tools = true
+extra        = [
+  "--metrics",
+  "--alias", "Muse-Glimmer-1.5-30B",
+  "--parallel", "1",
+  "--temp", "0",
+  "--glimmer-mode", "agent",
+  "--glimmer-draft", "/models/muse-glimmer-1.5-30b/drafts/Muse-Glimmer-DFlash-mix.gguf"
+]

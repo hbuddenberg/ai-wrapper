@@ -1,0 +1,36 @@
+[model]
+alias  = "gemma-4-12b-it-heretic-turbo"
+engine = "llama-tom"
+file   = "model.gguf"
+
+[args]
+ctx_size     = 131072
+n_gpu_layers = 99
+flash_attn   = true
+load_timeout = 120
+default_max_tokens = 8192
+supports_reasoning = true
+supports_reasoning_effort = false
+supports_tools = true
+mmproj       = "mmproj.gguf"
+extra        = [
+  # TurboQuant 3-bit KV cache (llama-tom) on Gemma 4 12B
+  "--metrics",
+  "--cache-type-k", "q8_0",
+  "--cache-type-v", "turbo3",
+  "--batch-size", "2048",
+  "--ubatch-size", "512",
+  "--reasoning-effort", "medium",
+  "--jinja",
+  "--spec-type", "ngram-mod",
+  "--temp", "1.0",
+  "--top-p", "0.95",
+  "--top-k", "64",
+  "--min-p", "0.0",
+  "--repeat-penalty", "1.0",
+  "--dry-multiplier", "0.5",
+  "--dry-base", "1.75",
+  "--dry-allowed-length", "3",
+  "--dry-penalty-last-n", "2048",
+  "--chat-template-kwargs", "{\"enable_thinking\": false}"
+]
