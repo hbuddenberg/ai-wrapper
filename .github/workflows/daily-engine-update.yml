@@ -43,6 +43,11 @@ jobs:
             ref: ""
             mode: release
             arg: BEL_REF
+          - engine: llama-moe
+            repo: ggml-org/llama.cpp
+            ref: master
+            mode: branch
+            arg: SOURCE_REF
 
     steps:
       - uses: actions/checkout@v4

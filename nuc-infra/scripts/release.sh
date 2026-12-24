@@ -35,6 +35,7 @@ IMAGES=(
   "${REGISTRY}/${GH_USER}/llama-atomic:${IMAGE_TAG}"
   "${REGISTRY}/${GH_USER}/llama-tom:${IMAGE_TAG}"
   "${REGISTRY}/${GH_USER}/llama-betelgeuse:${IMAGE_TAG}"
+  "${REGISTRY}/${GH_USER}/llama-moe:${IMAGE_TAG}"
 )
 
 NETWORK_NAME="ai-isolated-net"
