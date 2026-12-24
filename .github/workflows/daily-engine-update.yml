@@ -1,0 +1,165 @@
+name: Daily engine upstream update
+
+on:
+  schedule:
+    # 03:00 UTC = 00:00 America/Argentina/Buenos_Aires (UTC-3)
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: llama-cuda
+            repo: ggml-org/llama.cpp
+            ref: master
+            mode: branch
+            arg: SOURCE_REF
+          - engine: llama-tom
+            repo: TheTom/llama-cpp-turboquant
+            ref: ""
+            mode: branch
+            arg: SOURCE_REF
+          - engine: llama-atomic
+            repo: AtomicBot-ai/atomic-llama-cpp-turboquant
+            ref: ""
+            mode: branch
+            arg: SOURCE_REF
+          - engine: llama-bonsai
+            repo: PrismML-Eng/llama.cpp
+            ref: prism
+            mode: branch
+            arg: SOURCE_REF
+          - engine: llama-betelgeuse
+            repo: Betelgeuse-AI/Betelgeuse
+            ref: ""
+            mode: release
+            arg: BEL_REF
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Free disk space for CUDA build
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Resolve upstream commit
+        id: upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ matrix.repo }}
+          REF: ${{ matrix.ref }}
+          MODE: ${{ matrix.mode }}
+          ARG_NAME: ${{ matrix.arg }}
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          set -euo pipefail
+          if [ "${MODE}" = "release" ]; then
+            TAG=$(gh api "repos/${REPO}/releases/latest" --jq '.tag_name')
+            OBJ=$(gh api "repos/${REPO}/git/ref/tags/${TAG}")
+            SHA=$(echo "$OBJ" | jq -r '.object.sha')
+            TYPE=$(echo "$OBJ" | jq -r '.object.type')
+            if [ "$TYPE" = "tag" ]; then
+              SHA=$(gh api "repos/${REPO}/git/tags/${SHA}" --jq '.object.sha')
+            fi
+            echo "upstream release ${TAG}"
+          else
+            if [ -n "${REF}" ]; then
+              SHA=$(gh api "repos/${REPO}/commits/${REF}" --jq '.sha')
+            else
+              SHA=$(gh api "repos/${REPO}/commits" --jq '.[0].sha')
+            fi
+          fi
+          CURRENT=$(grep -oP "ARG ${ARG_NAME}=\\K[0-9a-f]{40}" "${ENGINE}/Dockerfile" || true)
+          CHANGED=false
+          if [ -n "$SHA" ] && [ "$SHA" != "$CURRENT" ]; then CHANGED=true; fi
+          {
+            echo "sha=${SHA}"
+            echo "current=${CURRENT}"
+            echo "changed=${CHANGED}"
+            echo "short=${SHA:0:12}"
+          } >> "$GITHUB_OUTPUT"
+          echo "${ENGINE}: current=${CURRENT:-none} upstream=${SHA} changed=${CHANGED}"
+
+      - name: Bump Dockerfile pin
+        if: steps.upstream.outputs.changed == 'true'
+        env:
+          ENGINE: ${{ matrix.engine }}
+          ARG_NAME: ${{ matrix.arg }}
+          SHA: ${{ steps.upstream.outputs.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          p = Path(os.environ["ENGINE"]) / "Dockerfile"
+          arg = os.environ["ARG_NAME"]
+          sha = os.environ["SHA"]
+          s = p.read_text()
+          new, n = re.subn(rf"(ARG {arg}=)[0-9a-f]{{40}}", lambda m: m.group(1) + sha, s, count=1)
+          if n != 1:
+              raise SystemExit(f"ARG {arg} not found in {p}")
+          p.write_text(new)
+          print(f"{p}: {arg} -> {sha}")
+          PY
+
+      - uses: docker/login-action@v3
+        if: steps.upstream.outputs.changed == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.upstream.outputs.changed == 'true'
+
+      - name: Build candidate image
+        if: steps.upstream.outputs.changed == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.engine }}
+          load: true
+          tags: ghcr.io/${{ github.repository_owner }}/${{ matrix.engine }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Validate image engine schema
+        if: steps.upstream.outputs.changed == 'true'
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.engine }}:latest
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/cat "$IMAGE" /etc/llama-engine/flags.toml \
+            | python3 -c "import sys,tomllib; d=tomllib.loads(sys.stdin.read()); f=d['flags']['flags']; assert len(f) >= 100, f'too few flags: {len(f)}'; print('schema flags:', len(f))"
+
+      - name: Push updated latest image
+        if: steps.upstream.outputs.changed == 'true'
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.engine }}:latest
+        run: docker push "$IMAGE"
+
+      - name: Commit bumped Dockerfile
+        if: steps.upstream.outputs.changed == 'true'
+        env:
+          ENGINE: ${{ matrix.engine }}
+          SHORT: ${{ steps.upstream.outputs.short }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "${ENGINE}/Dockerfile"
+          git commit -m "chore(engines): bump ${ENGINE} to upstream ${SHORT} [skip ci]"
+          for attempt in 1 2 3; do
+            git pull --rebase origin main
+            if git push origin HEAD:main; then exit 0; fi
+            sleep 5
+          done
+          exit 1

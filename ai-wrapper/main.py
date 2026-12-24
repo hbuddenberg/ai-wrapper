@@ -90,6 +90,8 @@ def _parse_podman_timeout(name: str, default: float) -> float:
 
 PODMAN_TIMEOUT_S = _parse_podman_timeout("PODMAN_TIMEOUT_S", 30.0)
 PODMAN_RUN_TIMEOUT_S = _parse_podman_timeout("PODMAN_RUN_TIMEOUT_S", 300.0)
+PODMAN_PULL_TIMEOUT_S = _parse_podman_timeout("PODMAN_PULL_TIMEOUT_S", 120.0)
+ENGINE_PULL = os.getenv("ENGINE_PULL", "1").strip().lower() not in ("0", "false", "no", "off")
 
 def _parse_engine_ports(env: str) -> dict:
     # Per-engine published host port. Engines are mutually exclusive on the GPU,
@@ -132,7 +134,8 @@ DEFAULT_MAX_TOKENS = _parse_default_max_tokens("DEFAULT_MAX_TOKENS", 4096)
 _ARGS_ALLOWLIST = {"ctx_size", "n_gpu_layers", "flash_attn", "draft_model",
                    "draft_max", "draft_min", "load_timeout", "mmproj", "extra",
                    "default_max_tokens", "supports_reasoning",
-                   "supports_reasoning_effort", "supports_tools"}
+                   "supports_reasoning_effort", "supports_tools",
+                   "max_concurrency", "max_queue"}
 # Regex for extra items: --flag[=value] or bare value
 _EXTRA_FLAG_RE = re.compile(r'^--[A-Za-z0-9][A-Za-z0-9_.:=-]*$')
 _EXTRA_BARE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:=-]*$')
@@ -184,6 +187,48 @@ _cli_redirects: dict[str, str] = {}
 CATALOG_REFRESH_S = float(os.getenv("CATALOG_REFRESH_HOURS", "6")) * 3600
 MAINTENANCE_INTERVAL_S = float(os.getenv("MAINTENANCE_INTERVAL_S", "600"))
 _cli_semaphores: dict[str, asyncio.Semaphore] = {}
+
+_model_slot_sems: dict[str, asyncio.Semaphore] = {}
+_model_waiting: dict[str, int] = {}
+
+
+def _model_queue_limits(args: dict) -> tuple[int, int]:
+    try:
+        max_conc = int(args.get("max_concurrency", 1))
+    except (TypeError, ValueError):
+        max_conc = 1
+    try:
+        max_queue = int(args.get("max_queue", 8))
+    except (TypeError, ValueError):
+        max_queue = 8
+    return max(1, max_conc), max(0, max_queue)
+
+
+async def acquire_model_slot(alias: str, args: dict) -> None:
+    """Bound concurrent requests per model (FIFO queue) to protect VRAM/RAM."""
+    sem = _model_slot_sems.get(alias)
+    _, max_queue = _model_queue_limits(args)
+    if sem is None:
+        max_conc, _ = _model_queue_limits(args)
+        sem = asyncio.Semaphore(max_conc)
+        _model_slot_sems[alias] = sem
+    if not sem.locked():
+        await sem.acquire()
+        return
+    waiting = _model_waiting.get(alias, 0)
+    if waiting >= max_queue:
+        raise HTTPException(429, f"Request queue full for {alias!r} (max_queue={max_queue})")
+    _model_waiting[alias] = waiting + 1
+    try:
+        await sem.acquire()
+    finally:
+        _model_waiting[alias] = max(0, _model_waiting.get(alias, 1) - 1)
+
+
+def release_model_slot(alias: str) -> None:
+    sem = _model_slot_sems.get(alias)
+    if sem is not None:
+        sem.release()
 
 
 def scan_cli_registry() -> dict[str, dict]:
@@ -403,6 +448,14 @@ def _validate_args(args: dict, cfg_path: Path | str, schema_flags: set[str] | No
         log.error("Config %s: [args].draft_model %r must be a filename, not a path — excluded",
                   cfg_path, draft)
         return False
+    for qkey in ("max_concurrency", "max_queue"):
+        qval = args.get(qkey)
+        if qval is not None:
+            if isinstance(qval, bool) or not isinstance(qval, int) or qval < 0:
+                log.error(
+                    "Config %s: [args].%s %r must be a non-negative integer — excluded",
+                    cfg_path, qkey, qval)
+                return False
     default_max_tokens = args.get("default_max_tokens")
     if default_max_tokens is not None:
         # isinstance(True, int) is True in Python, so bool must be excluded
@@ -536,6 +589,7 @@ def scan_registry() -> dict[str, dict]:
 _WRAPPER_ONLY_ARGS = {
     "load_timeout", "default_max_tokens",
     "supports_reasoning", "supports_reasoning_effort", "supports_tools",
+    "max_concurrency", "max_queue",
 }  # accepted in config.toml, never a llama-server flag
 
 
@@ -662,6 +716,11 @@ async def start_engine(entry: dict) -> None:
 
     models_host = MODELS_HOST_DIR or "/models"
     image = f"ghcr.io/{GH_USER}/{entry['engine']}:latest"
+    if ENGINE_PULL:
+        try:
+            await podman("pull", "--quiet", image, check=True, timeout=PODMAN_PULL_TIMEOUT_S)
+        except Exception as exc:
+            log.warning("Image pull failed for %s; using local image if present: %s", image, exc)
     port = ENGINE_PORTS.get(entry["engine"])
     run_args = [
         "run", "--rm", "-d",
@@ -2098,13 +2157,18 @@ async def chat_completions(request: Request):
 
     # Swap (if needed) and register this request as in-flight, atomically
     await acquire_engine(alias, registry[alias])
+    try:
+        await acquire_model_slot(alias, model_args)
+    except BaseException:
+        await release_engine()
+        raise
 
     upstream = f"http://{ENGINE_CONTAINER}:{ENGINE_PORT}/v1/chat/completions"
     if body.get("stream"):
-        # The generator owns the in-flight slot: it releases it when the
-        # stream ends, errors, or the client disconnects.
+        # The generator owns the in-flight and queue slots: it releases them
+        # when the stream ends, errors, or the client disconnects.
         return StreamingResponse(
-            stream_upstream(upstream, body, request),
+            stream_upstream(upstream, body, request, alias),
             media_type="text/event-stream")
 
     try:
@@ -2115,10 +2179,11 @@ async def chat_completions(request: Request):
             status_code=r.status_code,
             media_type="application/json")
     finally:
+        release_model_slot(alias)
         await release_engine()
 
 
-async def stream_upstream(url: str, body: dict, request: Request):
+async def stream_upstream(url: str, body: dict, request: Request, alias: str | None = None):
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
             async with client.stream("POST", url, json=body) as r:
@@ -2135,5 +2200,7 @@ async def stream_upstream(url: str, body: dict, request: Request):
                         break
                     yield chunk
     finally:
+        if alias:
+            release_model_slot(alias)
         await release_engine()
 
