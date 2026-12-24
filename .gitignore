@@ -9,3 +9,11 @@ api-key
 bench-results.log
 libcublas*.so*
 data/api_providers.toml
+# Host runtime artifacts (Nuc-AI)
+bench-results.csv
+auto-upgrade.log
+*.bak-auto-upgrade
+lib*.so*
+graphify-out/
+# Separate appliance living in the deploy tree (own git repo, live data)
+nuc-infra/odysseus/
