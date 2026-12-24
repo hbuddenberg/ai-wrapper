@@ -40,6 +40,26 @@ extra        = ["--cache-type-k", "q3", "--cache-type-v", "q3"]
 
 Adding a model = creating a folder + `config.toml`. No code or compose change needed.
 
+### Instruct format and stop sequences
+
+The equivalent of a SillyTavern instruct preset is split in two:
+
+- **Prompt template**: a llama-server flag in `extra`, e.g.
+  `"--jinja", "--chat-template", "chatml"` (or `--chat-template-file` with a
+  custom Jinja file inside the model folder).
+- **Stop sequences**: `[args].stop`, a list of non-empty strings. The wrapper
+  merges it into every chat request, after the client's own `stop` and the
+  default `<|im_end|>` / `<|endoftext|>`, without duplicates. It is never
+  passed to llama-server as a flag. Any other type excludes the model.
+
+Example for a Mistral-Nemo merge that leaks ChatML tags as plain text:
+
+```toml
+[args]
+extra = ["--jinja", "--chat-template", "chatml"]
+stop  = ["<|im_end|>", "<|im_start|>", "</s>", "<|im_end", "</im_end>"]
+```
+
 ## Endpoints
 
 | Endpoint | Auth | Description |

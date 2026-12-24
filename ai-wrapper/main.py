@@ -136,7 +136,7 @@ _ARGS_ALLOWLIST = {"ctx_size", "n_gpu_layers", "flash_attn", "draft_model",
                    "default_max_tokens", "supports_reasoning",
                    "supports_reasoning_effort", "supports_tools",
                    "max_concurrency", "max_queue",
-                   "reasoning_effort_passthrough"}
+                   "reasoning_effort_passthrough", "stop"}
 # Regex for extra items: --flag[=value] or bare value
 _EXTRA_FLAG_RE = re.compile(r'^--[A-Za-z0-9][A-Za-z0-9_.:=-]*$')
 _EXTRA_BARE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:=-]*$')
@@ -421,6 +421,12 @@ def _validate_args(args: dict, cfg_path: Path | str, schema_flags: set[str] | No
     if unknown:
         log.error("Config %s: unknown [args] keys %s — excluded from registry", cfg_path, unknown)
         return False
+    stop = args.get("stop")
+    if stop is not None and not (
+        isinstance(stop, list) and all(isinstance(s, str) and s for s in stop)
+    ):
+        log.error("Config %s: [args].stop must be a list of non-empty strings — excluded", cfg_path)
+        return False
     extra = args.get("extra")
     if extra is not None:
         if not isinstance(extra, list):
@@ -591,6 +597,7 @@ _WRAPPER_ONLY_ARGS = {
     "load_timeout", "default_max_tokens",
     "supports_reasoning", "supports_reasoning_effort", "supports_tools",
     "max_concurrency", "max_queue", "reasoning_effort_passthrough",
+    "stop",  # per-model stop sequences, merged into each chat request
 }  # accepted in config.toml, never a llama-server flag
 
 
@@ -2157,6 +2164,12 @@ async def chat_completions(request: Request):
     elif isinstance(stops, list):
         if "<|im_end|>" not in stops:
             stops.append("<|im_end|>")
+    # Per-model stops (config.toml [args].stop), e.g. ChatML tags leaked as
+    # plain text by merges whose vocab lacks them as special tokens.
+    model_stops = model_args.get("stop") or []
+    if model_stops:
+        merged = body["stop"] if isinstance(body["stop"], list) else [body["stop"]]
+        body["stop"] = merged + [s for s in model_stops if s not in merged]
 
     # Swap (if needed) and register this request as in-flight, atomically
     await acquire_engine(alias, registry[alias])
