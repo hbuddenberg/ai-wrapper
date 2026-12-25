@@ -109,3 +109,98 @@ async def test_slow_but_alive_engine_still_waits_for_health():
 
     assert hits["n"] == 6
     assert not any(c[0] == "logs" for c in fake.calls)
+
+
+def _patches(fake, get):
+    return [patch.object(main, "_podman_exec", fake), patch.object(main, "VRAM_COOLDOWN_S", 0),
+            patch.object(main, "ENGINE_PULL", False), patch.object(httpx.AsyncClient, "get", get)]
+
+
+def _after_run(fake):
+    i = next(i for i, c in enumerate(fake.calls) if c[0] == "run")
+    return [c[0] for c in fake.calls[i:]]
+
+
+def _health_after(n):
+    hits = {"n": 0}
+
+    async def health(*_a, **_k):
+        hits["n"] += 1
+        if hits["n"] < n:
+            raise httpx.ConnectError("loading")
+        return httpx.Response(200)
+    return health
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["running", "created", "configured", "initialized"])
+async def test_alive_engine_is_inspected_and_never_killed(state):
+    fake = FakePodman(state=state, exit_code=0)
+    ps = _patches(fake, _health_after(12))
+    [p.start() for p in ps]
+    try:
+        await asyncio.wait_for(main.start_engine(ENTRY), timeout=15)
+    finally:
+        [p.stop() for p in ps]
+    after = _after_run(fake)
+    assert after.count("inspect") >= 2
+    assert "logs" not in after and "rm" not in after
+
+
+class HiccupPodman(FakePodman):
+    """`inspect` fails (podman error or timeout) while the container still exists."""
+
+    def __init__(self, mode):
+        super().__init__(state="running", exit_code=0)
+        self.mode = mode
+
+    async def __call__(self, *args, timeout=None):
+        if args[0] == "inspect":
+            self.calls.append(args)
+            if self.mode == "timeout":
+                raise main.PodmanTimeout("podman inspect timed out")
+            return (125, "", "database is locked") if self.mode == "error" else (0, "", "")
+        if args[0] == "container" and self.created:  # `container exists`: still there
+            self.calls.append(args)
+            return 0, "", ""
+        return await super().__call__(*args, timeout=timeout)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["error", "timeout", "empty"])
+async def test_podman_hiccup_never_kills_a_loading_engine(mode):
+    fake = HiccupPodman(mode)
+    ps = _patches(fake, _health_after(12))
+    [p.start() for p in ps]
+    try:
+        await asyncio.wait_for(main.start_engine(ENTRY), timeout=15)
+    finally:
+        [p.stop() for p in ps]
+    after = _after_run(fake)
+    assert after.count("inspect") >= 2
+    assert "logs" not in after and "rm" not in after and "stop" not in after
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_exit_check_still_removes_engine():
+    fake = FakePodman(state="running", exit_code=0)
+    started = asyncio.Event()
+
+    async def podman(*a, timeout=None):
+        if a[0] == "inspect":
+            started.set()
+            await asyncio.sleep(100)
+        return await fake(*a, timeout=timeout)
+
+    ps = _patches(podman, _refuse)
+    [p.start() for p in ps]
+    try:
+        task = asyncio.create_task(main.start_engine(ENTRY))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        [p.stop() for p in ps]
+    assert "rm" in _after_run(fake)
+    assert main.active_alias is None

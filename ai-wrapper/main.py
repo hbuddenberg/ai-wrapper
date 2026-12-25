@@ -746,14 +746,25 @@ def _engine_error_summary(log_text: str) -> str:
 
 
 async def _engine_exit_reason() -> str | None:
-    """None while the engine container runs; otherwise why it is gone (exit code + log)."""
-    rc, out, _err = await _podman_exec(
-        "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", ENGINE_CONTAINER,
-        timeout=PODMAN_TIMEOUT_S)
-    if rc != 0:
-        return "container disappeared"
+    """None while the engine container runs; otherwise why it is gone (exit code + log).
+
+    Only a definite answer kills the load: a podman hiccup (timeout, error, empty
+    output) returns None so the loop keeps polling /health until load_timeout."""
+    try:
+        rc, out, _err = await _podman_exec(
+            "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", ENGINE_CONTAINER,
+            timeout=PODMAN_TIMEOUT_S)
+        if rc != 0:
+            gone = await podman_rc("container", "exists", ENGINE_CONTAINER,
+                                   timeout=PODMAN_TIMEOUT_S)
+            return "container disappeared" if gone == 1 else None
+    except PodmanTimeout:
+        log.warning("podman inspect timed out while %s loads; still waiting", ENGINE_CONTAINER)
+        return None
     parts = out.split()
-    status = parts[0] if parts else "unknown"
+    if not parts:
+        return None
+    status = parts[0]
     if status in ("running", "created", "configured", "initialized"):
         return None
     code = parts[1] if len(parts) > 1 else "?"
