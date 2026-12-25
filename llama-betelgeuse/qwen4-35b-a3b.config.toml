@@ -18,7 +18,10 @@ extra        = [
   # i3-8109U (4 threads), RTX 3060 12 GiB.
   "--metrics",
   "--ple", "/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
-  "--batch-size", "512",
+  # batch-size must exceed the longest prompt: at 512, Betelgeuse 2e978aa asks
+  # for logits past the 512-entry buffer on >512-token prompts (tool-heavy
+  # agent turns): GGML_ASSERT without spec, heap corruption + segfault with DFlash2.
+  "--batch-size", "2048",
   "--ubatch-size", "512",
   "--parallel", "1",
   "--cache-type-k", "nvfp4",
