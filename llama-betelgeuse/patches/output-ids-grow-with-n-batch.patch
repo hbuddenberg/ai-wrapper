@@ -1,0 +1,17 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 5dd460a..eb9b5e6 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3623,8 +3623,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+         backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
+     }
+ 
+-    if (output_ids.empty()) {
+-        // init, never resized afterwards
++    if (output_ids.size() < (size_t) n_batch) {
++        // enter_prefill_phase() can raise cparams.n_batch above the value of the first
++        // reserve; grow the batch-index map with it, otherwise decode writes and
++        // get_logits_ith() reads past its end for batch indices >= the original n_batch
+         output_ids.resize(n_batch);
+     }
+ 

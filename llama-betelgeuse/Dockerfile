@@ -15,6 +15,11 @@ ENV LIBRARY_PATH=/usr/local/cuda/lib64/stubs
 
 ARG BEL_REF=2e978aafe3319ac1bcd1f229f055f7f6fd884932
 COPY extract_flags.py /tmp/extract_flags.py
+# Local fix: output_ids was sized once to the initial n_batch, but enter_prefill_phase()
+# raises cparams.n_batch (e.g. 512 -> 1024) for long prompts, so the next batch wrote and
+# read past the map (heap corruption with DFlash2, GGML_ASSERT in sampling without it).
+# If a BEL_REF bump makes `git apply --check` fail, re-port or drop it if fixed upstream.
+COPY patches/output-ids-grow-with-n-batch.patch /tmp/output-ids.patch
 RUN git clone --quiet https://github.com/zellige-ai/basinkv /basinkv \
     && git -C /basinkv checkout --quiet b57cbb9e32d259c71356d2ab4ae47db08f2a8854 \
     && test -f /basinkv/LICENSE
@@ -23,7 +28,9 @@ RUN git init -q . \
     && git remote add origin https://github.com/Betelgeuse-AI/Betelgeuse.git \
     && git fetch --depth 1 origin "$BEL_REF" \
     && git checkout -q FETCH_HEAD \
-    && git submodule update --init --recursive --depth 1
+    && git submodule update --init --recursive --depth 1 \
+    && git apply --check /tmp/output-ids.patch \
+    && git apply /tmp/output-ids.patch
 
 RUN cmake -B build -DCMAKE_BUILD_TYPE=Release \
     -DGGML_CUDA=ON -DGGML_CUDA_FA=ON -DGGML_CUDA_GRAPHS=ON \
