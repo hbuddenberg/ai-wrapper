@@ -732,8 +732,44 @@ async def stop_engine() -> None:
         active_alias = None
 
 
+ENGINE_EXIT_CHECK_S = 2.0   # how often the load loop checks the engine is still alive
+ENGINE_ERROR_LINES = 4      # error lines of the engine log quoted in the 503
+
+
+def _engine_error_summary(log_text: str) -> str:
+    """The last error lines of a llama-server log (" E " / error / failed / abort)."""
+    lines = [ln.strip() for ln in log_text.splitlines() if ln.strip()]
+    errors = [ln for ln in lines
+              if " E " in f" {ln} " or any(w in ln.lower() for w in ("error", "failed", "abort"))]
+    picked = (errors or lines)[-ENGINE_ERROR_LINES:]
+    return " | ".join(picked)[:800]
+
+
+async def _engine_exit_reason() -> str | None:
+    """None while the engine container runs; otherwise why it is gone (exit code + log)."""
+    rc, out, _err = await _podman_exec(
+        "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", ENGINE_CONTAINER,
+        timeout=PODMAN_TIMEOUT_S)
+    if rc != 0:
+        return "container disappeared"
+    parts = out.split()
+    status = parts[0] if parts else "unknown"
+    if status in ("running", "created", "configured", "initialized"):
+        return None
+    code = parts[1] if len(parts) > 1 else "?"
+    _rc, lout, lerr = await _podman_exec("logs", "--tail", "60", ENGINE_CONTAINER,
+                                         timeout=PODMAN_TIMEOUT_S)
+    summary = _engine_error_summary(f"{lout}\n{lerr}")
+    return f"exit code {code}" + (f": {summary}" if summary else "")
+
+
 async def start_engine(entry: dict) -> None:
-    """Stop the active engine, wait out the VRAM cooldown, start the target."""
+    """Stop the active engine, wait out the VRAM cooldown, start the target.
+
+    The engine runs without --rm so a crash during load keeps its logs: the load
+    loop checks the container every ENGINE_EXIT_CHECK_S and, if it exited, fails
+    at once with the exit code and the engine's last error lines (stop_engine()
+    removes the container afterwards)."""
     global active_alias
     await stop_engine()
     # NVIDIA driver needs time to release the eGPU memory map
@@ -748,7 +784,7 @@ async def start_engine(entry: dict) -> None:
             log.warning("Image pull failed for %s; using local image if present: %s", image, exc)
     port = ENGINE_PORTS.get(entry["engine"])
     run_args = [
-        "run", "--rm", "-d",
+        "run", "-d",
         "--name", ENGINE_CONTAINER,
         "--network", ENGINE_NETWORK,
         "--device", "nvidia.com/gpu=all",
@@ -762,7 +798,9 @@ async def start_engine(entry: dict) -> None:
     await podman(*run_args)
 
     timeout = float(entry["args"].get("load_timeout", DEFAULT_LOAD_TIMEOUT_S))
-    deadline = asyncio.get_running_loop().time() + timeout  # Fix 8: get_running_loop
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout  # Fix 8: get_running_loop
+    next_exit_check = loop.time() + ENGINE_EXIT_CHECK_S
     async with httpx.AsyncClient() as client:
         try:
             while True:
@@ -773,7 +811,15 @@ async def start_engine(entry: dict) -> None:
                         break
                 except httpx.HTTPError:
                     pass
-                if asyncio.get_running_loop().time() > deadline:  # Fix 8
+                if loop.time() >= next_exit_check:
+                    next_exit_check = loop.time() + ENGINE_EXIT_CHECK_S
+                    reason = await _engine_exit_reason()
+                    if reason:
+                        log.error("Engine for %s exited during load: %s", entry["alias"], reason)
+                        await stop_engine()
+                        raise HTTPException(
+                            503, f"Engine for {entry['alias']!r} exited during load ({reason})")
+                if loop.time() > deadline:  # Fix 8
                     await stop_engine()
                     raise HTTPException(503, f"Engine for {entry['alias']!r} failed health check")
                 await asyncio.sleep(0.5)

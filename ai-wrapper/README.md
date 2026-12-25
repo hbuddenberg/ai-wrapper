@@ -6,7 +6,7 @@ Single OpenAI-compatible endpoint for the NUC AI appliance. Proxies requests to 
 
 1. Client sends a request to `/v1/chat/completions` with a model alias (e.g. `qwen-32b-speed`)
 2. `ai-wrapper` resolves the alias to an engine via the model registry (folder-based autodiscovery)
-3. If a different engine is active, it stops it, waits 1.5 s for NVIDIA driver memory release, then starts the target engine via the host Podman socket
+3. If a different engine is active, it stops it, waits 1.5 s for NVIDIA driver memory release, then starts the target engine via the host Podman socket. While the engine loads, the wrapper polls `/health` and every 2 s checks that the container is still running: if it exits during load (OOM, bad flag, missing MTP layers…), the request fails at once with `503 Engine for '<alias>' exited during load (exit code N: <last engine error lines>)` instead of waiting out `load_timeout`. The engine container is started without `--rm` so its logs survive the crash; the wrapper removes it after reading them.
 4. The request is proxied (streaming or non-streaming) to the engine's `llama-server` at port 8080
 5. On completion, the engine slot is released; another request may reuse it or trigger another swap
 
