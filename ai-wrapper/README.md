@@ -10,6 +10,7 @@ Single OpenAI-compatible endpoint for the NUC AI appliance. Proxies requests to 
    If the engine dies **after** loading (e.g. OOM on a long prompt), the request that hits it gets `503 Engine for '<alias>' died during the request (exit code N: ...); the next request reloads it` (as an SSE `error` event when streaming) and the model stops being the active engine, so the next request reloads it. An engine idle for more than 30 s is checked before reuse, so one that died while idle is reloaded transparently.
 4. The request is proxied (streaming or non-streaming) to the engine's `llama-server` at port 8080. Long prompts can need minutes of prefill before the first token, so the engine read timeout is `ENGINE_READ_TIMEOUT_S` (default 3600 s) and a streaming client receives an SSE comment (`: keep-alive`) every 15 s while nothing else arrives, so its own idle timeout does not fire; OpenAI clients ignore comment lines. A non-streaming request that outlives the timeout gets `504` advising `stream=true`.
 5. On completion, the engine slot is released; another request may reuse it or trigger another swap
+   Memory guards: the engine container is capped at host RAM minus `ENGINE_RAM_RESERVE_MB`; a newly loaded model must leave at least `ENGINE_VRAM_RESERVE_MB` of VRAM free (else it is stopped and the swap returns 503 saying how much was left); an engine idle for `ENGINE_IDLE_UNLOAD_S` (1 h) is unloaded by the maintenance loop so VRAM and RAM return to the host.
 
 Concurrency is managed by a single `asyncio.Condition` guard — the swap waits for all in-flight requests to drain before stopping the active engine.
 
@@ -99,6 +100,10 @@ upstream. Requests that fit behave exactly as before.
 | `PODMAN_URL` | No | `unix:///run/podman/podman.sock` | Podman socket URL |
 | `ENGINE_NETWORK` | No | `nuc-infra_ai-isolated-net` | Podman network for engine containers |
 | `GH_USER` | Yes | — | GitHub username owning the GHCR images |
+| `ENGINE_READ_TIMEOUT_S` | No | `3600` | Read timeout waiting for the engine (long prefill) |
+| `ENGINE_RAM_RESERVE_MB` | No | `1024` | RAM kept for other host processes: the engine container runs with `--memory (host MemTotal − reserve)`; `0` disables the cap |
+| `ENGINE_VRAM_RESERVE_MB` | No | `256` | After load, free VRAM is measured (nvidia-smi via CDI); a model that leaves less is stopped and the swap answers 503 naming free/reserve MiB; `0` disables the check |
+| `ENGINE_IDLE_UNLOAD_S` | No | `3600` | An engine that served no request for this long is stopped by the maintenance loop, freeing its VRAM and RAM; `0` disables it |
 
 ## Local development
 

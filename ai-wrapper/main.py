@@ -733,10 +733,56 @@ async def stop_engine() -> None:
         active_alias = None
 
 
+def _env_number(name: str, default: float) -> float:
+    """Positive-or-zero float env var (0 disables a guard); invalid -> default."""
+    raw = os.getenv(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        log.warning("%s=%r is not a valid number; using default %s", name, raw, default)
+        return default
+    if val < 0:
+        log.warning("%s=%r must be >= 0; using default %s", name, raw, default)
+        return default
+    return val
+
+
+# Memory guards for the rest of the host: an engine must not take the whole machine.
+ENGINE_RAM_RESERVE_MB = int(_env_number("ENGINE_RAM_RESERVE_MB", 1024))    # other processes keep this much RAM
+ENGINE_VRAM_RESERVE_MB = int(_env_number("ENGINE_VRAM_RESERVE_MB", 256))  # and this much VRAM free
+ENGINE_IDLE_UNLOAD_S = _env_number("ENGINE_IDLE_UNLOAD_S", 3600.0)        # unused this long -> free VRAM+RAM
 ENGINE_EXIT_CHECK_S = 2.0   # how often the load loop checks the engine is still alive
 ENGINE_IDLE_RECHECK_S = 30.0  # an engine idle longer than this is checked before reuse
 _engine_idle_since: float | None = None  # loop time the engine went idle (no request)
 ENGINE_ERROR_LINES = 4      # error lines of the engine log quoted in the 503
+
+
+def _host_mem_total_mib(meminfo: str | Path = "/proc/meminfo") -> int | None:
+    """Host RAM total in MiB (the container sees the host's /proc/meminfo)."""
+    try:
+        for line in Path(meminfo).read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return round(int(line.split()[1]) / 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+async def _free_vram_mib(image: str) -> int | None:
+    """Free VRAM via the host nvidia-smi (CDI injects it when the GPU is attached)."""
+    try:
+        rc, out, _err = await _podman_exec(
+            "run", "--rm", "--pull", "never", "--device", "nvidia.com/gpu=all",
+            "--security-opt", "label=disable", "--entrypoint", "nvidia-smi", image,
+            "--query-gpu=memory.free", "--format=csv,noheader,nounits",
+            timeout=PODMAN_TIMEOUT_S)
+        if rc == 0:
+            return int(out.strip().splitlines()[0].strip())
+    except (PodmanTimeout, ValueError, IndexError):
+        pass
+    return None
 
 
 def _engine_error_summary(log_text: str) -> str:
@@ -811,6 +857,13 @@ async def start_engine(entry: dict) -> None:
     ]
     if port:  # publish the engine on its dedicated host port (5121-5123)
         run_args += ["-p", f"{port}:{ENGINE_PORT}"]
+    if ENGINE_RAM_RESERVE_MB > 0:
+        total = _host_mem_total_mib()
+        if total and total > ENGINE_RAM_RESERVE_MB:
+            # cgroup cap: the engine cannot take more than the host minus the reserve
+            run_args += ["--memory", f"{total - ENGINE_RAM_RESERVE_MB}m"]
+        else:
+            log.warning("MemTotal unknown or below the reserve; ENGINE_RAM_RESERVE_MB cap not applied")
     run_args += ["-v", f"{models_host}:/models:ro,z", image, *build_engine_command(entry)]
     await podman(*run_args)
 
@@ -848,6 +901,18 @@ async def start_engine(entry: dict) -> None:
             except Exception as exc:
                 log.error("Cleanup after cancelled engine start failed: %s", exc)
             raise
+
+    if ENGINE_VRAM_RESERVE_MB > 0:
+        free = await _free_vram_mib(image)
+        if free is None:
+            log.warning("Could not measure free VRAM; ENGINE_VRAM_RESERVE_MB check skipped")
+        elif free < ENGINE_VRAM_RESERVE_MB:
+            await stop_engine()
+            msg = (f"Engine for {entry['alias']!r} loaded but leaves only {free} MiB VRAM free "
+                   f"(< reserve {ENGINE_VRAM_RESERVE_MB} MiB); lower ctx_size / KV or pick a "
+                   f"smaller model so other processes keep their VRAM")
+            log.error(msg)
+            raise HTTPException(503, msg)
 
     # active_alias is written by acquire_engine under _guard
     log.info("Engine ready: %s (%s)", entry["alias"], entry["engine"])
@@ -947,6 +1012,9 @@ async def release_engine() -> None:
     global _inflight, _engine_idle_since
     async with _guard:
         _inflight -= 1
+        if _inflight < 0:  # a release without its acquire: clamp and say so
+            log.warning("release_engine without a matching acquire (inflight=%d)", _inflight)
+            _inflight = 0
         if _inflight == 0:
             _engine_idle_since = asyncio.get_running_loop().time()
         _guard.notify_all()
@@ -1076,10 +1144,50 @@ async def refresh_api_limits() -> dict:
     return {"ok": not errors, "errors": errors, "providers": {p: len(m) for p, m in _api_limits.items()}}
 
 
+async def _idle_unload_if_due() -> str | None:
+    """Stop the engine (freeing VRAM and RAM) when it served nothing for ENGINE_IDLE_UNLOAD_S."""
+    global active_alias, _swapping, _engine_idle_since
+    if ENGINE_IDLE_UNLOAD_S <= 0 or active_alias is None:
+        return None
+    idle_since = _engine_idle_since
+    if (_inflight > 0 or _swapping or idle_since is None
+            or asyncio.get_running_loop().time() - idle_since < ENGINE_IDLE_UNLOAD_S):
+        return None
+    async with _guard:
+        # re-read the stamp: a request may have used the engine while we waited
+        idle_since = _engine_idle_since
+        if (_inflight > 0 or _swapping or active_alias is None or idle_since is None
+                or asyncio.get_running_loop().time() - idle_since < ENGINE_IDLE_UNLOAD_S):
+            return None
+        prev = active_alias
+        _swapping = True
+    try:
+        log.info("Engine %s idle for %.0f s; unloading to free VRAM and RAM", prev,
+                 asyncio.get_running_loop().time() - idle_since)
+        await stop_engine()
+    except PodmanTimeout as exc:
+        log.error("Podman timed out during idle unload (was: %r): %s", prev, exc)
+    except BaseException:
+        await _clear_swapping()
+        raise
+    try:
+        async with _guard:
+            _swapping = False
+            _engine_idle_since = None
+            active_alias = None
+            _guard.notify_all()
+    except BaseException:
+        await _clear_swapping()
+        raise
+    log.info("Idle engine unloaded (was: %s), VRAM and RAM freed", prev)
+    return prev
+
+
 async def _maintenance_loop() -> None:
-    """Housekeeping: remove leftover agent work dirs and keep the model catalog fresh."""
+    """Housekeeping: stale agent work dirs, catalog, and the idle-engine unload."""
     while True:
         try:
+            await _idle_unload_if_due()
             removed = acp_proxy.sweep_stale_workdirs()
             if removed:
                 log.info("Removed %d stale agent work dir(s)", removed)
@@ -1132,9 +1240,10 @@ async def lifespan(app: FastAPI):
             log.info("WRAPPER_MODE='persistent': Pre-loading default model %r...", DEFAULT_MODEL)
             try:
                 await start_engine(registry[DEFAULT_MODEL])
-                global active_alias
+                global active_alias, _engine_idle_since
                 async with _guard:
                     active_alias = DEFAULT_MODEL
+                    _engine_idle_since = asyncio.get_running_loop().time()  # unused preload also ages
                 log.info("WRAPPER_MODE='persistent': Default model %r is ready", DEFAULT_MODEL)
             except Exception as exc:
                 log.error("Failed to pre-load persistent model %r: %s", DEFAULT_MODEL, exc)
