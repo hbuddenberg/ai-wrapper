@@ -1,0 +1,42 @@
+# Qwen tournament: best official Qwen per generation on this host
+
+Compare official Qwen 3.5 / 3.6 / 3.8 / 4 (best GGUF that fits RTX 3060 12 GiB + 16 GiB RAM),
+each tuned for this hardware on top of the official sampling; add MoE, MTP and token-prediction
+(speculative) variants. Quality: gpu-viz full battery. Speed: fixed-prompt decode/prefill t/s.
+
+## Specs
+- S1: "busca las mejores versuones de los 3.8 3.6 etc para comoarsr... pero que la confgiuracuon sea lo mejro para etse hardware en relacionn al offciial"
+- S2: "veamos cual es lammejro version en este hardware y agrega vercioens moe mtp y prediccion de token"
+- S3: "descargate el 3.6 original y revsia la verdionque fucnionen aca ... paraa asi hacer comparativa real..."
+- S4: "y la idea es que los optimices para qye fucnionen de la mejro forma posiibel"
+
+## Tasks
+- [x] T1 (S1,S3): download official GGUFs: unsloth 3.5/3.6 27B UD-IQ3_XXS + 35B-A3B UD-IQ4_XS, 3.8-27B UD-IQ3_XXS, Arki05 3.8 3.15bpw — route inline
+- [x] T2 (S2,S4): speed sweep per model: GPU split (--fit / -ngl / --n-cpu-moe), KV type, ubatch — inline
+- [x] T3 (S2): token-prediction variants: MTP (draft-mtp, embedded head), DFlash2 where VRAM allows, ngram-mod — inline
+- [x] T4 (S1): gpu-viz full battery over the final set; quality + speed table — inline
+- [x] T5: write configs back (models dir) and record results here
+
+## Log
+- L1: "bsica una version de qwen 3.8 que quepa en este hardware... queior hacer competir qwen3.5 3.6 3.8 y 4 mas que todo para ver calidad"
+- L2: Official sampling (model cards): 3.5 thinking presence 1.5; 3.6/3.8/4 thinking presence 0.0; all temp 1.0 top_p 0.95 top_k 20 min_p 0.
+- L3: gpu-viz bench sends temperature 0.7 in every request (bench.run_once) - same for all models, not official.
+- L4: Speculative decoding (MTP/DFlash2/ngram) preserves the output distribution: it changes speed only, so quality is measured once per model and spec variants are measured for speed.
+- L5: llama-cuda 5090ef2 supports --spec-type draft-mtp, draft-dflash2, ngram-mod and --fit.
+- L6: Speed sweep (decode t/s, mean of code/prose/json, 640 tok, temp 1.0; /tmp/qwen-tune/results.jsonl):
+  dense 27B - 3.8 unsloth UD-IQ3_XXS: MTP n2 33.6 (accept 53-83 %), MTP n3 31.7, base 21.6, KV q4 21.5, ngram 21.4;
+  3.8 Arki05 3.15bpw: base 20.8, ngram 20.6 (no MTP head); 3.6 UD-IQ2_M MTP: MTP n2 33.2, base 20.9;
+  3.5 UD-IQ3_XXS: 19.7 (11.9 GiB VRAM, no MTP head); 3.6 UD-IQ3_XXS (11.2 GiB, partial CPU): 3.1-4.8 -> dropped.
+  MoE 35B-A3B UD-IQ4_XS - 3.6: n-cpu-moe 18 = 14.2-15.2, MTP n2 14.7 / n3 14.4 (no gain: CPU-bound experts), ncmoe20 11.1, fit 10.0, ncmoe16 9.5, ncmoe14 OOM;
+  3.5: ncmoe18 14.4, fit 10.3; Qwen4 (Betelgeuse, DFlash2, current config) 10.9. ngram-mod never helps on these prompts.
+- L7: Root causes of failed loads: `--fit on` aborts when n_gpu_layers is set ("n_gpu_layers already set by user", then OOM); non -MTP GGUFs have no MTP layers ("model doesn't contain MTP layers"). ai-wrapper waited load_timeout on each -> fixed (ef04d73, ba47e90).
+- L8: Final configs written in ~/models: qwen3.8-27b + draft-mtp n2; qwen3.6-27b-mtp-iq2m + draft-mtp n2 (fit off, ngl 99); qwen3.5/3.6-35b-a3b(-mtp) fit off + n-cpu-moe 18 + ngl 99; MTP off on MoE.
+- L9: User chose official per-model sampling for the quality battery; runner /tmp/qwen-tune/battery.py (gpu-viz cases, temperature stripped). gpu-viz to gain a sampling mode + hard cases (gpu-viz T21/T22).
+- L10: Quality (official per-model sampling; 29 cases every model ran = 21 base + 8 hard; /tmp/qwen-tune/final.jsonl, gpu-viz records 53-60):
+  qwen4-35b-a3b 28/29 (96.6 %, 92.9 s and 941 tok per correct); qwen3.8-27b 27/29 (93.1 %, 47.3 s, 1388 tok);
+  qwen3.8-27b-arki05 27/29 (68.8 s); qwen3.5-35b-a3b 26/29 (141.7 s); qwen3.6-27b-mtp-iq2m 25/29 (57.9 s);
+  qwen3.5-27b 25/29 (105.1 s); qwen3.6-35b-a3b-mtp 25/29 (159.9 s; 21/21 base but 4/8 hard); qwen3.5-9b 23/29 (53.5 s).
+  hard.instruct_multi failed for every model.
+- L11: qwen3.5-27b needs fit off + ngl 99 + batch 1024 / ubatch 256: --fit offloaded layers under RAM pressure (3.4 t/s), fit off with ubatch 512 crashed on long prompts (11.9 GiB VRAM).
+- L12: ai-wrapper load-crash fix deployed (auto-upgrade recreate 22:09); live check: a GGUF without MTP layers + draft-mtp -> 503 "exited during load (exit code 1: ... failed to create MTP context ...)" in 16 s (was 240-600 s).
+- L13: Open: after a crash AFTER load, ai-wrapper keeps the dead alias active and every request fails fast without reloading.
