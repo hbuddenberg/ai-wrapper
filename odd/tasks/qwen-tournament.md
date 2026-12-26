@@ -39,4 +39,4 @@ each tuned for this hardware on top of the official sampling; add MoE, MTP and t
   hard.instruct_multi failed for every model.
 - L11: qwen3.5-27b needs fit off + ngl 99 + batch 1024 / ubatch 256: --fit offloaded layers under RAM pressure (3.4 t/s), fit off with ubatch 512 crashed on long prompts (11.9 GiB VRAM).
 - L12: ai-wrapper load-crash fix deployed (auto-upgrade recreate 22:09); live check: a GGUF without MTP layers + draft-mtp -> 503 "exited during load (exit code 1: ... failed to create MTP context ...)" in 16 s (was 240-600 s).
-- L13: Open: after a crash AFTER load, ai-wrapper keeps the dead alias active and every request fails fast without reloading.
+- L13: Fixed (4dac52f, deployed 22:28): engine dying after load -> 503 "died during the request (...)" and the next request reloads it; idle >30 s engines are checked before reuse. Live: podman kill -> 503 in 4 s, next request reloaded (10 s); kill + 35 s idle -> transparent reload (10 s).
