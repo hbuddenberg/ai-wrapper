@@ -7,6 +7,7 @@ strict VRAM isolation (only one engine runs at a time).
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -972,14 +973,31 @@ def _died_detail(alias: str | None, reason: str) -> str:
     return f"Engine for {alias!r} died during the request ({reason}); the next request reloads it"
 
 
+# Long prompts (100k+ tokens on a MoE at ~220 t/s) need minutes of prefill before the
+# first token: the engine read timeout must outlast that, and a streaming client gets an
+# SSE comment every ENGINE_KEEPALIVE_S so its own idle timeout does not fire meanwhile.
+ENGINE_READ_TIMEOUT_S = _parse_podman_timeout("ENGINE_READ_TIMEOUT_S", 3600.0)
+ENGINE_KEEPALIVE_S = 15.0
+SSE_KEEPALIVE = b": keep-alive\n\n"   # SSE comment line: ignored by OpenAI clients
+
+
+def _engine_timeout() -> httpx.Timeout:
+    return httpx.Timeout(ENGINE_READ_TIMEOUT_S, connect=10.0)
+
+
 async def _post_upstream(url: str, body: dict, alias: str) -> Response:
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
+        async with httpx.AsyncClient(timeout=_engine_timeout()) as client:
             r = await client.post(url, json=body)
     except httpx.HTTPError as exc:
         reason = await _engine_died(alias)
         if reason:
             raise HTTPException(503, _died_detail(alias, reason)) from exc
+        if isinstance(exc, httpx.TimeoutException):
+            raise HTTPException(
+                504, f"Engine for {alias!r} did not answer within ENGINE_READ_TIMEOUT_S="
+                     f"{ENGINE_READ_TIMEOUT_S:.0f}s (very long prompt?); use stream=true, "
+                     f"which keeps the connection alive during the prefill") from exc
         raise
     return Response(content=r.content, status_code=r.status_code, media_type="application/json")
 
@@ -2378,22 +2396,76 @@ async def chat_completions(request: Request):
         await release_engine()
 
 
+async def _upstream_chunks(url: str, body: dict):
+    """The whole engine exchange as one byte iterator: request, headers, body.
+
+    llama-server sends its response headers only with the first token (after the
+    prefill), so the keep-alive timer must already run while the headers are awaited.
+    A non-200 answer becomes one SSE error event."""
+    async with httpx.AsyncClient(timeout=_engine_timeout()) as client:
+        async with client.stream("POST", url, json=body) as r:
+            if r.status_code != 200:
+                raw = (await r.aread())[:4096].decode(errors="replace")
+                try:
+                    err_payload = json.loads(raw)
+                except Exception:
+                    err_payload = {"error": {"message": raw, "code": r.status_code}}
+                yield f"data: {json.dumps(err_payload)}\n\n".encode()
+                return
+            async for chunk in r.aiter_bytes():
+                yield chunk
+
+
+async def _with_keepalive(chunks, request: Request):
+    """Relay `chunks`; while none arrives for ENGINE_KEEPALIVE_S, yield SSE_KEEPALIVE.
+
+    The upstream iterator runs in its own task (cancelling a pending __anext__ would
+    break the generator) behind a small queue (backpressure). A ping is only sent
+    between SSE events, never inside one; stops when the client disconnects."""
+    queue: asyncio.Queue = asyncio.Queue(maxsize=64)
+    done = object()
+
+    async def pump():
+        try:
+            async with contextlib.aclosing(chunks) as it:
+                async for c in it:
+                    await queue.put(c)
+            await queue.put(done)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the consumer
+            await queue.put(exc)
+
+    task = asyncio.create_task(pump())
+    at_boundary = True  # nothing sent yet, or the last chunk closed an event
+    try:
+        while True:
+            try:
+                item = await asyncio.wait_for(queue.get(), ENGINE_KEEPALIVE_S)
+            except asyncio.TimeoutError:
+                if await request.is_disconnected():
+                    return
+                if at_boundary:
+                    yield SSE_KEEPALIVE
+                continue
+            if item is done:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            if await request.is_disconnected():
+                return
+            at_boundary = item.endswith(b"\n\n")
+            yield item
+    finally:
+        task.cancel()
+        try:
+            await task
+        except BaseException:  # noqa: BLE001 - cancellation/cleanup only
+            pass
+
+
 async def stream_upstream(url: str, body: dict, request: Request, alias: str | None = None):
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
-            async with client.stream("POST", url, json=body) as r:
-                if r.status_code != 200:
-                    raw = (await r.aread())[:4096].decode(errors="replace")
-                    try:
-                        err_payload = json.loads(raw)
-                    except Exception:
-                        err_payload = {"error": {"message": raw, "code": r.status_code}}
-                    yield f"data: {json.dumps(err_payload)}\n\n".encode()
-                    return
-                async for chunk in r.aiter_bytes():
-                    if await request.is_disconnected():
-                        break
-                    yield chunk
+        async for chunk in _with_keepalive(_upstream_chunks(url, body), request):
+            yield chunk
     except httpx.HTTPError:
         reason = await _engine_died(alias) if alias else None
         if not reason:
