@@ -770,6 +770,15 @@ def _host_mem_total_mib(meminfo: str | Path = "/proc/meminfo") -> int | None:
     return None
 
 
+async def _warmup_engine() -> None:
+    """One 1-token request so CUDA graphs / the MTP draft context exist before the
+    VRAM reserve is measured (they are allocated on the first decode)."""
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
+        await client.post(
+            f"http://{ENGINE_CONTAINER}:{ENGINE_PORT}/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1})
+
+
 async def _free_vram_mib(image: str) -> int | None:
     """Free VRAM via the host nvidia-smi (CDI injects it when the GPU is attached)."""
     try:
@@ -903,6 +912,10 @@ async def start_engine(entry: dict) -> None:
             raise
 
     if ENGINE_VRAM_RESERVE_MB > 0:
+        try:
+            await _warmup_engine()
+        except Exception as exc:  # noqa: BLE001 - a failed warm-up only risks a wrong measure
+            log.warning("Warm-up request failed (%s); measuring VRAM as loaded", exc)
         free = await _free_vram_mib(image)
         if free is None:
             log.warning("Could not measure free VRAM; ENGINE_VRAM_RESERVE_MB check skipped")

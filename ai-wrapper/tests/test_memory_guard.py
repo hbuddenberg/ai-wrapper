@@ -59,7 +59,8 @@ def _start(entry=ENTRY):
                patch.object(main, "VRAM_COOLDOWN_S", 0),
                patch.object(main, "ENGINE_PULL", False),
                patch.object(httpx.AsyncClient, "get", _ok_health),
-               patch.object(main, "_host_mem_total_mib", return_value=TOTAL_MIB)]
+               patch.object(main, "_host_mem_total_mib", return_value=TOTAL_MIB),
+               patch.object(main, "_warmup_engine", AsyncMock())]
     return fake, patches
 
 
@@ -375,3 +376,45 @@ async def test_persistent_preload_sets_idle_stamp_and_ages_out():
     with patch.object(main, "ENGINE_IDLE_UNLOAD_S", 3600), patch.object(main, "stop_engine", AsyncMock()) as st:
         assert await main._idle_unload_if_due() == "d"
     assert st.await_count == 1 and main.active_alias is None and main._swapping is False
+
+
+@pytest.mark.asyncio
+async def test_vram_is_measured_after_a_warmup_request():
+    """CUDA graphs and the MTP draft are allocated on the first decode: measuring right
+    after /health overestimates free VRAM, so a 1-token warm-up runs first."""
+    order = []
+
+    async def warmup():
+        order.append("warmup")
+
+    async def free(image):
+        order.append("measure")
+        return 200
+    fake, ps = _start()
+    ps += [patch.object(main, "ENGINE_RAM_RESERVE_MB", 0),
+           patch.object(main, "ENGINE_VRAM_RESERVE_MB", 128),
+           patch.object(main, "_warmup_engine", warmup),
+           patch.object(main, "_free_vram_mib", free)]
+    [p.start() for p in ps]
+    try:
+        await main.start_engine(ENTRY)
+    finally:
+        [p.stop() for p in ps]
+    assert order == ["warmup", "measure"]
+
+
+@pytest.mark.asyncio
+async def test_warmup_failure_does_not_block_the_load():
+    async def warmup():
+        raise RuntimeError("warmup blew up")
+    fake, ps = _start()
+    ps += [patch.object(main, "ENGINE_RAM_RESERVE_MB", 0),
+           patch.object(main, "ENGINE_VRAM_RESERVE_MB", 128),
+           patch.object(main, "_warmup_engine", warmup),
+           patch.object(main, "_free_vram_mib", AsyncMock(return_value=200))]
+    [p.start() for p in ps]
+    try:
+        await main.start_engine(ENTRY)
+    finally:
+        [p.stop() for p in ps]
+    assert sum(c[0] == "stop" for c in fake.calls) == 1
