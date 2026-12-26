@@ -10,12 +10,16 @@ each tuned for this hardware on top of the official sampling; add MoE, MTP and t
 - S3: "descargate el 3.6 original y revsia la verdionque fucnionen aca ... paraa asi hacer comparativa real..."
 - S4: "y la idea es que los optimices para qye fucnionen de la mejro forma posiibel"
 
+- S5: "posibilidades de tener contextos mas grandes para estos modelso (si se puede haz un bkp de la cofngi actual y genera las nuevas)"
+
 ## Tasks
 - [x] T1 (S1,S3): download official GGUFs: unsloth 3.5/3.6 27B UD-IQ3_XXS + 35B-A3B UD-IQ4_XS, 3.8-27B UD-IQ3_XXS, Arki05 3.8 3.15bpw — route inline
 - [x] T2 (S2,S4): speed sweep per model: GPU split (--fit / -ngl / --n-cpu-moe), KV type, ubatch — inline
 - [x] T3 (S2): token-prediction variants: MTP (draft-mtp, embedded head), DFlash2 where VRAM allows, ngram-mod — inline
 - [x] T4 (S1): gpu-viz full battery over the final set; quality + speed table — inline
 - [x] T5: write configs back (models dir) and record results here
+
+- [x] T6 (S5): backup configs (config.toml.bak-ctx16k-20261225), sweep ctx per model (KV type, n-cpu-moe, kv-host-mib) with load + VRAM + needle at ~85 % ctx, write the largest working ctx per model — inline
 
 ## Log
 - L1: "bsica una version de qwen 3.8 que quepa en este hardware... queior hacer competir qwen3.5 3.6 3.8 y 4 mas que todo para ver calidad"
@@ -40,3 +44,10 @@ each tuned for this hardware on top of the official sampling; add MoE, MTP and t
 - L11: qwen3.5-27b needs fit off + ngl 99 + batch 1024 / ubatch 256: --fit offloaded layers under RAM pressure (3.4 t/s), fit off with ubatch 512 crashed on long prompts (11.9 GiB VRAM).
 - L12: ai-wrapper load-crash fix deployed (auto-upgrade recreate 22:09); live check: a GGUF without MTP layers + draft-mtp -> 503 "exited during load (exit code 1: ... failed to create MTP context ...)" in 16 s (was 240-600 s).
 - L13: Fixed (4dac52f, deployed 22:28): engine dying after load -> 503 "died during the request (...)" and the next request reloads it; idle >30 s engines are checked before reuse. Live: podman kill -> 503 in 4 s, next request reloaded (10 s); kill + 35 s idle -> transparent reload (10 s).
+- L14: S5 context sweep (/tmp/qwen-tune/ctx.jsonl; needle = 6-digit code at 40 % depth, all found). Backups: ~/models/<m>/config.toml.bak-ctx16k-20261225. Applied:
+  qwen3.6-35b-a3b(-mtp), qwen3.5-35b-a3b 16k -> 128k (KV q8, n-cpu-moe 22; ~11.6 t/s, prefill ~220 t/s, needle 94k OK);
+  new aliases qwen3.6-35b-a3b-256k / qwen3.5-35b-a3b-256k (KV q4, ncmoe 22; 8.7 / 9.5 t/s; needle 103k OK; weights hardlinked);
+  qwen4-35b-a3b 16k -> 64k (kv-host-mib 512; needle 47k OK in 560 s, prefill 95 t/s; 128k loads but a ~94k prompt outlives the 600 s proxy read timeout -> HTTP 500);
+  qwen3.8-27b-arki05 -> 56k KV q4 (needle 36k OK, prefill 546 t/s); qwen3.8-27b and qwen3.6-27b-mtp-iq2m -> 32k KV q4 + ubatch 256 / batch 1024 (MTP draft needs its own KV: 48k OOM);
+  qwen3.5-27b -> 24k KV q4 (32k OOM). All 10 changed aliases verified to load and answer (job-27).
+- L15: Follow-up: ai-wrapper maps an upstream httpx.ReadTimeout (very long prefill) to an unhandled 500; should be 504 with a clear message.
