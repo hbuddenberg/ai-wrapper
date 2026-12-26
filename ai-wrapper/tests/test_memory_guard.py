@@ -3,7 +3,7 @@ engine that has been idle for an hour so VRAM and RAM come back.
 
 - ENGINE_RAM_RESERVE_MB (default 1024): the engine container is started with a
   podman --memory cap = host MemTotal - reserve, so the rest of the host keeps it.
-- ENGINE_VRAM_RESERVE_MB (default 256): after load, free VRAM is queried; a model
+- ENGINE_VRAM_RESERVE_MB (default 128): after load, free VRAM is queried; a model
   that leaves less than the reserve is stopped and the swap fails with 503 telling
   why. Reserve 0 disables both checks.
 - ENGINE_IDLE_UNLOAD_S (default 3600): the maintenance loop stops an engine that
@@ -210,7 +210,7 @@ async def test_releasing_the_last_request_starts_the_idle_clock():
 
 def test_reserve_defaults_and_env():
     assert main.ENGINE_RAM_RESERVE_MB == 1024
-    assert main.ENGINE_VRAM_RESERVE_MB == 256
+    assert main.ENGINE_VRAM_RESERVE_MB == 128
     assert main.ENGINE_IDLE_UNLOAD_S == 3600.0
 
 
@@ -346,3 +346,32 @@ def test_env_number_zero_negative_and_garbage():
     os.environ["MEMGUARD_T"] = "120.5"
     assert main._env_number("MEMGUARD_T", 3600.0) == 120.5
     del os.environ["MEMGUARD_T"]
+
+
+@pytest.mark.asyncio
+async def test_unmatched_release_warns_clamps_and_stamps(caplog):
+    with caplog.at_level("WARNING"):
+        await main.release_engine()
+    assert main._inflight == 0 and main._engine_idle_since is not None
+    assert any("without a matching acquire" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_persistent_preload_sets_idle_stamp_and_ages_out():
+    entry = {"alias": "d", "engine": "llama-cuda", "folder": "d", "file": "d.gguf", "args": {}}
+
+    async def no_maint():
+        pass
+    with patch.object(main, "WRAPPER_MODE", "persistent"), patch.object(main, "DEFAULT_MODEL", "d"), \
+         patch.object(main, "API_KEY", "k"), patch.object(main, "scan_registry", return_value={"d": entry}), \
+         patch.object(main, "podman_rc", AsyncMock(return_value=0)), \
+         patch.object(main, "stop_engine", AsyncMock()), patch.object(main, "start_engine", AsyncMock()), \
+         patch.object(main, "_maintenance_loop", no_maint):
+        async with main.lifespan(main.app):
+            stamp = main._engine_idle_since
+    assert stamp is not None
+    main.active_alias = "d"
+    main._engine_idle_since = stamp - 4000
+    with patch.object(main, "ENGINE_IDLE_UNLOAD_S", 3600), patch.object(main, "stop_engine", AsyncMock()) as st:
+        assert await main._idle_unload_if_due() == "d"
+    assert st.await_count == 1 and main.active_alias is None and main._swapping is False

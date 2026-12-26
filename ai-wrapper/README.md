@@ -102,7 +102,7 @@ upstream. Requests that fit behave exactly as before.
 | `GH_USER` | Yes | — | GitHub username owning the GHCR images |
 | `ENGINE_READ_TIMEOUT_S` | No | `3600` | Read timeout waiting for the engine (long prefill) |
 | `ENGINE_RAM_RESERVE_MB` | No | `1024` | RAM kept for other host processes: the engine container runs with `--memory (host MemTotal − reserve)`; `0` disables the cap |
-| `ENGINE_VRAM_RESERVE_MB` | No | `256` | After load, free VRAM is measured (nvidia-smi via CDI); a model that leaves less is stopped and the swap answers 503 naming free/reserve MiB; `0` disables the check |
+| `ENGINE_VRAM_RESERVE_MB` | No | `128` | After load, free VRAM is measured (nvidia-smi via CDI); a model that leaves less is stopped and the swap answers 503 naming free/reserve MiB; `0` disables the check |
 | `ENGINE_IDLE_UNLOAD_S` | No | `3600` | An engine that served no request for this long is stopped by the maintenance loop, freeing its VRAM and RAM; `0` disables it |
 
 ## Local development

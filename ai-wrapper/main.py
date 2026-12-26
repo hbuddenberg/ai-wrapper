@@ -751,7 +751,7 @@ def _env_number(name: str, default: float) -> float:
 
 # Memory guards for the rest of the host: an engine must not take the whole machine.
 ENGINE_RAM_RESERVE_MB = int(_env_number("ENGINE_RAM_RESERVE_MB", 1024))    # other processes keep this much RAM
-ENGINE_VRAM_RESERVE_MB = int(_env_number("ENGINE_VRAM_RESERVE_MB", 256))  # and this much VRAM free
+ENGINE_VRAM_RESERVE_MB = int(_env_number("ENGINE_VRAM_RESERVE_MB", 128))  # and this much VRAM free
 ENGINE_IDLE_UNLOAD_S = _env_number("ENGINE_IDLE_UNLOAD_S", 3600.0)        # unused this long -> free VRAM+RAM
 ENGINE_EXIT_CHECK_S = 2.0   # how often the load loop checks the engine is still alive
 ENGINE_IDLE_RECHECK_S = 30.0  # an engine idle longer than this is checked before reuse
