@@ -733,6 +733,8 @@ async def stop_engine() -> None:
 
 
 ENGINE_EXIT_CHECK_S = 2.0   # how often the load loop checks the engine is still alive
+ENGINE_IDLE_RECHECK_S = 30.0  # an engine idle longer than this is checked before reuse
+_engine_idle_since: float | None = None  # loop time the engine went idle (no request)
 ENGINE_ERROR_LINES = 4      # error lines of the engine log quoted in the 503
 
 
@@ -768,8 +770,11 @@ async def _engine_exit_reason() -> str | None:
     if status in ("running", "created", "configured", "initialized"):
         return None
     code = parts[1] if len(parts) > 1 else "?"
-    _rc, lout, lerr = await _podman_exec("logs", "--tail", "60", ENGINE_CONTAINER,
-                                         timeout=PODMAN_TIMEOUT_S)
+    try:
+        _rc, lout, lerr = await _podman_exec("logs", "--tail", "60", ENGINE_CONTAINER,
+                                             timeout=PODMAN_TIMEOUT_S)
+    except PodmanTimeout:  # the exit is known; only the log excerpt is lost
+        lout = lerr = ""
     summary = _engine_error_summary(f"{lout}\n{lerr}")
     return f"exit code {code}" + (f": {summary}" if summary else "")
 
@@ -874,7 +879,19 @@ async def acquire_engine(alias: str, entry: dict) -> None:
             f"Requested model {alias!r} requires setting WRAPPER_MODE=dynamic."
         )
 
-    global _swapping, _inflight, active_alias
+    global _swapping, _inflight, active_alias, _engine_idle_since
+    # An engine idle for a while may have died since its last request (crash, OOM
+    # kill): check it before trusting the fast path, so the request reloads it.
+    now = asyncio.get_running_loop().time()
+    if (active_alias == alias and _inflight == 0 and _engine_idle_since is not None
+            and now - _engine_idle_since > ENGINE_IDLE_RECHECK_S):
+        _engine_idle_since = now
+        reason = await _engine_exit_reason()
+        if reason:
+            log.error("Idle engine for %s is gone (%s); reloading", alias, reason)
+            async with _guard:
+                if active_alias == alias and _inflight == 0 and not _swapping:
+                    active_alias = None
     while True:
         async with _guard:
             if _swapping:
@@ -926,10 +943,45 @@ async def _clear_swapping() -> None:
 
 
 async def release_engine() -> None:
-    global _inflight
+    global _inflight, _engine_idle_since
     async with _guard:
         _inflight -= 1
+        if _inflight == 0:
+            _engine_idle_since = asyncio.get_running_loop().time()
         _guard.notify_all()
+
+
+async def _engine_died(alias: str | None) -> str | None:
+    """After an upstream failure: why the engine is gone, or None if it still runs.
+
+    A dead engine stops being the active alias, so the next request for the model
+    reloads it instead of hitting the dead container (stop_engine() in start_engine
+    removes it)."""
+    global active_alias
+    reason = await _engine_exit_reason()
+    if not reason:
+        return None
+    log.error("Engine for %s died after load: %s", alias, reason)
+    async with _guard:
+        if active_alias == alias and not _swapping:
+            active_alias = None
+    return reason
+
+
+def _died_detail(alias: str | None, reason: str) -> str:
+    return f"Engine for {alias!r} died during the request ({reason}); the next request reloads it"
+
+
+async def _post_upstream(url: str, body: dict, alias: str) -> Response:
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
+            r = await client.post(url, json=body)
+    except httpx.HTTPError as exc:
+        reason = await _engine_died(alias)
+        if reason:
+            raise HTTPException(503, _died_detail(alias, reason)) from exc
+        raise
+    return Response(content=r.content, status_code=r.status_code, media_type="application/json")
 
 
 def check_auth(request: Request) -> None:
@@ -2320,12 +2372,7 @@ async def chat_completions(request: Request):
             media_type="text/event-stream")
 
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
-            r = await client.post(upstream, json=body)
-        return Response(
-            content=r.content,
-            status_code=r.status_code,
-            media_type="application/json")
+        return await _post_upstream(upstream, body, alias)
     finally:
         release_model_slot(alias)
         await release_engine()
@@ -2347,6 +2394,13 @@ async def stream_upstream(url: str, body: dict, request: Request, alias: str | N
                     if await request.is_disconnected():
                         break
                     yield chunk
+    except httpx.HTTPError:
+        reason = await _engine_died(alias) if alias else None
+        if not reason:
+            raise
+        err = {"error": {"message": _died_detail(alias, reason), "code": 503}}
+        # leading blank line: the cut may have left a partial SSE line behind
+        yield f"\n\ndata: {json.dumps(err)}\n\n".encode()
     finally:
         if alias:
             release_model_slot(alias)
