@@ -266,6 +266,7 @@ class _UrlClient:
 
     def stream(self, method, url, **k):
         self.urls.append(url)
+        self.headers = k.get("headers") or {}
         client = self
 
         class _Resp:
@@ -293,6 +294,7 @@ async def test_http_url_is_downloaded_and_becomes_a_data_url():
         out = await main._fetch_image_url("https://example.com/cat.png")
     assert out == "data:image/png;base64," + __import__("base64").b64encode(b"\x89PNGdata").decode()
     assert client.urls == ["https://example.com/cat.png"]
+    assert client.headers.get("User-Agent") == main.VISION_USER_AGENT
 
 
 @pytest.mark.asyncio

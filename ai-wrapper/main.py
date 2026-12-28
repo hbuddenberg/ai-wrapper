@@ -780,6 +780,8 @@ _vision_sidecar_lock = asyncio.Lock()
 VISION_URL_MAX_BYTES = int(_env_number("VISION_URL_MAX_BYTES", 10 * 1024 * 1024))
 VISION_URL_TIMEOUT_S = 20.0
 VISION_ALLOW_PRIVATE_URLS = os.getenv("VISION_ALLOW_PRIVATE_URLS", "off").lower() in ("1", "on", "true")
+# Many CDNs (Wikimedia) reject a missing/python User-Agent with 403.
+VISION_USER_AGENT = "ai-wrapper/1.0 (self-hosted vision image fetch)"
 
 
 def _sidecar_run_args(entry: dict, total_mib: int | None, reserve_mib: int) -> list[str]:
@@ -922,7 +924,8 @@ async def _fetch_image_url(url: str) -> str:
                                      follow_redirects=False) as client:
             for _hop in range(3):
                 await _check_image_url(cur)
-                async with client.stream("GET", cur) as r:
+                async with client.stream(
+                        "GET", cur, headers={"User-Agent": VISION_USER_AGENT, "Accept": "image/*"}) as r:
                     if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
                         cur = urljoin(cur, r.headers["location"])
                         continue
