@@ -778,7 +778,8 @@ _vision_sidecar_lock = asyncio.Lock()
 
 # Images given as http(s) URLs are downloaded by the wrapper (never by the model).
 VISION_URL_MAX_BYTES = int(_env_number("VISION_URL_MAX_BYTES", 10 * 1024 * 1024))
-VISION_URL_TIMEOUT_S = 20.0
+VISION_URL_TIMEOUT_S = 20.0          # per read/connect
+VISION_URL_TOTAL_DEADLINE_S = 60.0  # whole download, even with slow drips
 VISION_ALLOW_PRIVATE_URLS = os.getenv("VISION_ALLOW_PRIVATE_URLS", "off").lower() in ("1", "on", "true")
 # Many CDNs (Wikimedia) reject a missing/python User-Agent with 403.
 VISION_USER_AGENT = "ai-wrapper/1.0 (self-hosted vision image fetch)"
@@ -887,27 +888,33 @@ async def _host_addrs(host: str) -> list[str]:
 
 
 def _ip_is_private(addr: str) -> bool:
+    """Anything not globally routable is refused: private, loopback, link-local, CGNAT
+    (100.64/10, the Tailscale range on this appliance), documentation and reserved."""
     try:
         ip = ipaddress.ip_address(addr)
     except ValueError:
         return True
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    return (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
-            or ip.is_multicast or ip.is_unspecified)
+    return (not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local
+            or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
 
 
 async def _check_image_url(url: str) -> str:
-    """Validate an http(s) image URL (scheme + not a private/loopback target); returns url."""
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
+    """Validate an http(s) image URL (scheme + not a non-public target); returns url."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError as exc:
+        raise HTTPException(400, f"malformed image URL: {url[:80]!r}") from exc
+    if parts.scheme.lower() not in ("http", "https") or not host:
         raise HTTPException(400, f"image URL must be http(s): {url[:80]!r}")
     if VISION_ALLOW_PRIVATE_URLS:
         return url
     try:
-        addrs = await _host_addrs(parts.hostname)
-    except OSError as exc:
-        raise HTTPException(400, f"image URL host does not resolve: {parts.hostname!r}") from exc
+        addrs = await _host_addrs(host)
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise HTTPException(400, f"image URL host does not resolve: {host!r}") from exc
     if not addrs or any(_ip_is_private(a) for a in addrs):
         raise HTTPException(
             400, f"image URL points to a private/loopback address ({parts.hostname!r}); "
@@ -919,15 +926,20 @@ async def _fetch_image_url(url: str) -> str:
     """Download an http(s) image (<= VISION_URL_MAX_BYTES, image/* content type, at most
     3 redirects each re-validated) and return it as a data: URL."""
     cur = url
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + VISION_URL_TOTAL_DEADLINE_S
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(VISION_URL_TIMEOUT_S),
                                      follow_redirects=False) as client:
-            for _hop in range(3):
+            for _hop in range(4):  # the URL plus at most 3 redirects
                 await _check_image_url(cur)
                 async with client.stream(
                         "GET", cur, headers={"User-Agent": VISION_USER_AGENT, "Accept": "image/*"}) as r:
                     if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
-                        cur = urljoin(cur, r.headers["location"])
+                        nxt = urljoin(cur, r.headers["location"])
+                        if urlsplit(cur).scheme.lower() == "https" and urlsplit(nxt).scheme.lower() != "https":
+                            raise HTTPException(400, "image URL redirected from https to http; refused")
+                        cur = nxt
                         continue
                     if r.status_code != 200:
                         raise HTTPException(502, f"image URL returned HTTP {r.status_code}")
@@ -941,6 +953,9 @@ async def _fetch_image_url(url: str) -> str:
                         if len(buf) > VISION_URL_MAX_BYTES:
                             raise HTTPException(
                                 400, f"image too large (> {VISION_URL_MAX_BYTES // (1024 * 1024)} MiB)")
+                        if loop.time() > deadline:
+                            raise HTTPException(
+                                504, f"image URL download took longer than {VISION_URL_TOTAL_DEADLINE_S:.0f}s")
                     return (f"data:{ctype};base64," + base64.b64encode(bytes(buf)).decode())
             raise HTTPException(400, "image URL redirected too many times")
     except HTTPException:
@@ -956,8 +971,8 @@ async def _describe_image(url: str, question: str) -> str:
     if key in _vision_cache:
         _vision_cache.move_to_end(key)
         return _vision_cache[key]
-    await _ensure_vision_sidecar()
     source = url if url.startswith("data:") else await _fetch_image_url(url)
+    await _ensure_vision_sidecar()
     desc = await _sidecar_describe(source, question)
     _vision_cache[key] = desc
     while len(_vision_cache) > VISION_CACHE_SIZE:
@@ -990,8 +1005,8 @@ async def _apply_vision_bridge(body: dict, model_args: dict) -> bool:
                 continue
             io = part.get("image_url", part.get("input_image"))
             url = io if isinstance(io, str) else (io or {}).get("url", "")
-            if not isinstance(url, str) or not (url.startswith("data:") or url.startswith("http://")
-                                                or url.startswith("https://")):
+            low = url.lower() if isinstance(url, str) else ""
+            if not (low.startswith("data:") or low.startswith("http://") or low.startswith("https://")):
                 raise HTTPException(
                     400, "image_url must be a data: URL or an http(s) URL for a model without vision")
             desc = await _describe_image(url, question)

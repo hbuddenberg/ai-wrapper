@@ -393,6 +393,72 @@ async def test_redirect_to_a_private_address_is_refused():
     with patch.object(main.httpx, "AsyncClient", client), \
          patch.object(main, "_host_addrs", addrs):
         with pytest.raises(HTTPException) as ei:
-            await main._fetch_image_url("https://example.com/start.png")
+            await main._fetch_image_url("http://example.com/start.png")
     assert ei.value.status_code == 400 and "private" in ei.value.detail.lower()
-    assert client.urls == ["https://example.com/start.png"]
+    assert client.urls == ["http://example.com/start.png"]
+
+
+@pytest.mark.asyncio
+async def test_cgnat_tailscale_addresses_are_rejected():
+    for host in ("100.64.0.1", "100.100.100.100", "100.101.102.103"):
+        with patch.object(main, "_host_addrs", AsyncMock(return_value=[host])):
+            with pytest.raises(HTTPException) as ei:
+                await main._check_image_url("http://tailnet-peer/x.png")
+        assert ei.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_malformed_host_is_400_not_500():
+    for url in ("http://a..b/x.png", "http://[::1/x.png"):
+        with pytest.raises(HTTPException) as ei:
+            await main._check_image_url(url)
+        assert ei.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_three_redirects_are_followed():
+    hops = iter(["/b", "/c", "/d"])
+
+    class C(_UrlClient):
+        def stream(self, method, url, **k):
+            self.urls.append(url)
+            nxt = next(hops, None)
+            if nxt is None:
+                return super().stream(method, url, **k)
+
+            class R:
+                status_code = 302
+                headers = {"location": nxt}
+
+            class Cm:
+                async def __aenter__(s):
+                    return R()
+
+                async def __aexit__(s, *a):
+                    return False
+            return Cm()
+    client = C(content=b"IMG")
+    with patch.object(main.httpx, "AsyncClient", client), \
+         patch.object(main, "_host_addrs", AsyncMock(return_value=["93.184.216.34"])):
+        out = await main._fetch_image_url("https://example.com/a")
+    assert out.startswith("data:image/png;base64,") and len(set(client.urls)) == 4
+
+
+@pytest.mark.asyncio
+async def test_https_to_http_redirect_is_refused():
+    client = _RedirectClient("http://example.com/x.png")
+    with patch.object(main.httpx, "AsyncClient", client), \
+         patch.object(main, "_host_addrs", AsyncMock(return_value=["93.184.216.34"])):
+        with pytest.raises(HTTPException) as ei:
+            await main._fetch_image_url("https://example.com/start.png")
+    assert ei.value.status_code == 400 and "https to http" in ei.value.detail
+
+
+@pytest.mark.asyncio
+async def test_private_url_does_not_start_the_sidecar():
+    ens = AsyncMock()
+    with patch.object(main, "_ensure_vision_sidecar", ens), \
+         patch.object(main, "_host_addrs", AsyncMock(return_value=["127.0.0.1"])):
+        with pytest.raises(HTTPException):
+            await main._describe_image("http://internal/x.png", "q")
+    assert ens.await_count == 0
