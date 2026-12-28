@@ -7,6 +7,8 @@ strict VRAM isolation (only one engine runs at a time).
 
 import asyncio
 import base64
+import hashlib
+import collections
 import contextlib
 import json
 import logging
@@ -756,6 +758,190 @@ ENGINE_IDLE_UNLOAD_S = _env_number("ENGINE_IDLE_UNLOAD_S", 3600.0)        # unus
 ENGINE_EXIT_CHECK_S = 2.0   # how often the load loop checks the engine is still alive
 ENGINE_IDLE_RECHECK_S = 30.0  # an engine idle longer than this is checked before reuse
 _engine_idle_since: float | None = None  # loop time the engine went idle (no request)
+
+# Vision sidecar: a small VLM on the CPU describes images for text-only models.
+VISION_SIDECAR_ALIAS = os.getenv("VISION_SIDECAR_ALIAS", "vision-sidecar")
+VISION_SIDECAR_CONTAINER = "vision-sidecar"
+VISION_SIDECAR_LOAD_TIMEOUT_S = float(_env_number("VISION_SIDECAR_LOAD_TIMEOUT_S", 180.0))
+VISION_CACHE_SIZE = 64
+VISION_DESCRIBE_PROMPT = (
+    "Describí esta imagen con detalle para otro modelo de texto que no puede verla. "
+    "Transcribí literalmente todo el texto visible. Mencioná colores, números, personas, "
+    "objetos, cantidades y cómo están dispuestos.")
+_vision_cache: "collections.OrderedDict[str, str]" = collections.OrderedDict()
+_vision_sidecar_started = False
+_vision_sidecar_last_used: float | None = None
+_vision_sidecar_lock = asyncio.Lock()
+
+
+def _sidecar_run_args(entry: dict, total_mib: int | None, reserve_mib: int) -> list[str]:
+    """podman run args for the sidecar: same image and engine network, CPU only."""
+    args = dict(entry.get("args", {}))
+    args["n_gpu_layers"] = 0
+    args.pop("flash_attn", None)
+    cmd = build_engine_command(dict(entry, args=args))
+    models_host = MODELS_HOST_DIR or "/models"
+    image = f"ghcr.io/{GH_USER}/{entry['engine']}:latest"
+    run = ["run", "-d", "--name", VISION_SIDECAR_CONTAINER, "--network", ENGINE_NETWORK,
+           # the engine images link libcuda: the stub bundled in the models dir lets the
+           # CPU-only sidecar start without the GPU device (CUDA init then fails gracefully)
+           "-e", "LD_LIBRARY_PATH=/usr/local/lib:/models/.vision-stubs"]
+    if total_mib and reserve_mib > 0 and total_mib > reserve_mib:
+        run += ["--memory", f"{total_mib - reserve_mib}m"]
+    run += ["-v", f"{models_host}:/models:ro,z", image, *cmd]
+    return run
+
+
+async def _ensure_vision_sidecar() -> None:
+    """Start the sidecar container (CPU) on first use; it stays up while used."""
+    global _vision_sidecar_started, _vision_sidecar_last_used
+    now = asyncio.get_running_loop().time()
+    if _vision_sidecar_started:
+        _vision_sidecar_last_used = now
+        return
+    async with _vision_sidecar_lock:
+        if _vision_sidecar_started:
+            _vision_sidecar_last_used = now
+            return
+        entry = scan_registry().get(VISION_SIDECAR_ALIAS)
+        if not entry:
+            raise HTTPException(
+                503, f"No vision sidecar configured: add a model folder '{VISION_SIDECAR_ALIAS}' "
+                     f"with a small VLM and its mmproj to give text-only models vision")
+        # remove a stale container first: a previous sidecar may still exist (e.g. after
+        # a describe timeout or a wrapper restart) and `podman run --name` would refuse
+        await _podman_exec("rm", "--ignore", "-f", VISION_SIDECAR_CONTAINER, timeout=PODMAN_TIMEOUT_S)
+        args = _sidecar_run_args(entry, _host_mem_total_mib(), ENGINE_RAM_RESERVE_MB)
+        rc, _out, err = await _podman_exec(*args, timeout=PODMAN_TIMEOUT_S * 4)
+        if rc != 0:
+            raise HTTPException(503, f"Vision sidecar failed to start: {err.strip()[:300]}")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + VISION_SIDECAR_LOAD_TIMEOUT_S
+        ok = False
+        async with httpx.AsyncClient() as client:
+            while True:
+                try:
+                    r = await client.get(
+                        f"http://{VISION_SIDECAR_CONTAINER}:{ENGINE_PORT}/health", timeout=2.0)
+                    if r.status_code == 200:
+                        ok = True
+                        break
+                except httpx.HTTPError:
+                    pass
+                if loop.time() > deadline:
+                    break
+                await asyncio.sleep(0.2)
+        if not ok:
+            await _podman_exec("rm", "--ignore", "-f", VISION_SIDECAR_CONTAINER, timeout=PODMAN_TIMEOUT_S)
+            raise HTTPException(
+                503, f"Vision sidecar did not become ready within {VISION_SIDECAR_LOAD_TIMEOUT_S:.0f}s")
+        _vision_sidecar_started = True
+        _vision_sidecar_last_used = loop.time()
+        log.info("Vision sidecar ready (%s)", VISION_SIDECAR_ALIAS)
+
+
+async def _sidecar_describe(url: str, question: str) -> str:
+    """Ask the sidecar to describe one image (CPU VLM, OpenAI chat with an image part)."""
+    global _vision_sidecar_started
+    prompt = VISION_DESCRIBE_PROMPT
+    if question:
+        prompt += f" La consulta del usuario es: {question.strip()[:500]!r}. Enfocate en lo que necesita."
+    prompt += " Respondé solo con la descripción."
+    body = {"messages": [{"role": "user", "content": [
+        {"type": "text", "text": prompt},
+        {"type": "image_url", "image_url": {"url": url}}]}],
+        "max_tokens": 1024, "temperature": 0.2,
+        "chat_template_kwargs": {"enable_thinking": False}}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
+            r = await client.post(
+                f"http://{VISION_SIDECAR_CONTAINER}:{ENGINE_PORT}/v1/chat/completions", json=body)
+        if r.status_code != 200:
+            raise HTTPException(503, f"Vision sidecar error {r.status_code}: {r.text[:300]}")
+        text = ((r.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+        if not text:
+            raise HTTPException(503, "Vision sidecar returned an empty description")
+        return text
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        _vision_sidecar_started = False  # it may be gone: the next request restarts it
+        raise HTTPException(503, f"Vision sidecar unreachable: {exc}") from exc
+
+
+async def _describe_image(url: str, question: str) -> str:
+    """Cached description of one image (data URL); identical images are asked once."""
+    global _vision_sidecar_last_used
+    key = hashlib.sha256(url.encode()).hexdigest()
+    if key in _vision_cache:
+        _vision_cache.move_to_end(key)
+        return _vision_cache[key]
+    await _ensure_vision_sidecar()
+    desc = await _sidecar_describe(url, question)
+    _vision_cache[key] = desc
+    while len(_vision_cache) > VISION_CACHE_SIZE:
+        _vision_cache.popitem(last=False)
+    _vision_sidecar_last_used = asyncio.get_running_loop().time()
+    return desc
+
+
+async def _apply_vision_bridge(body: dict, model_args: dict) -> bool:
+    """Give vision to a model without mmproj: describe each image part with the
+    sidecar and replace it by the text description in place."""
+    if "mmproj" in model_args:            # native vision: untouched
+        return False
+    msgs = body.get("messages")
+    if not isinstance(msgs, list):
+        return False
+    changed = False
+    for msg in msgs:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        question = " ".join(p.get("text", "") for p in content
+                            if isinstance(p, dict) and p.get("type") == "text")
+        parts, did = [], False
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") not in ("image_url", "input_image"):
+                parts.append(part)
+                continue
+            io = part.get("image_url", part.get("input_image"))
+            url = io if isinstance(io, str) else (io or {}).get("url", "")
+            if not isinstance(url, str) or not url.startswith("data:"):
+                raise HTTPException(
+                    400, "image_url must be a data: URL for a model without vision "
+                         "(the vision sidecar cannot fetch external URLs)")
+            desc = await _describe_image(url, question)
+            parts.append({"type": "text",
+                          "text": "[Imagen adjunta descrita por un modelo de visión; el modelo "
+                                  f"de texto no puede ver la imagen directamente.\n{desc}]"})
+            did = changed = True
+        if did:
+            msg["content"] = parts
+    return changed
+
+
+async def _stop_idle_vision_sidecar() -> bool:
+    """Stop the sidecar container when it has not been used for ENGINE_IDLE_UNLOAD_S."""
+    global _vision_sidecar_started, _vision_sidecar_last_used
+    if not _vision_sidecar_started:
+        return False
+    if ENGINE_IDLE_UNLOAD_S <= 0 or _vision_sidecar_last_used is None:
+        return False
+    idle = asyncio.get_running_loop().time() - _vision_sidecar_last_used
+    if idle < ENGINE_IDLE_UNLOAD_S:
+        return False
+    log.info("Vision sidecar idle for %.0f s; stopping (RAM freed)", idle)
+    try:
+        await _podman_exec("stop", "--ignore", "-t", "2", VISION_SIDECAR_CONTAINER, timeout=PODMAN_TIMEOUT_S)
+        await _podman_exec("rm", "--ignore", "-f", VISION_SIDECAR_CONTAINER, timeout=PODMAN_TIMEOUT_S)
+    except PodmanTimeout as exc:
+        log.warning("Podman timed out stopping the vision sidecar: %s", exc)
+    _vision_sidecar_started = False
+    _vision_sidecar_last_used = None
+    return True
 ENGINE_ERROR_LINES = 4      # error lines of the engine log quoted in the 503
 
 
@@ -1201,6 +1387,7 @@ async def _maintenance_loop() -> None:
     while True:
         try:
             await _idle_unload_if_due()
+            await _stop_idle_vision_sidecar()
             removed = acp_proxy.sweep_stale_workdirs()
             if removed:
                 log.info("Removed %d stale agent work dir(s)", removed)
@@ -1241,11 +1428,15 @@ async def lifespan(app: FastAPI):
             "Refusing to run open. Set WRAPPER_API_KEY or set ALLOW_ANONYMOUS=true to override.")
 
     scan_registry()
-    # Clean up any engine left over from a previous wrapper run
+    # Clean up any engine / vision sidecar left over from a previous wrapper run
     try:
         await stop_engine()
     except RuntimeError as exc:
         log.warning("Startup cleanup: %s", exc)
+    try:
+        await _podman_exec("rm", "--ignore", "-f", VISION_SIDECAR_CONTAINER, timeout=PODMAN_TIMEOUT_S)
+    except PodmanTimeout as exc:
+        log.warning("Startup cleanup of the vision sidecar timed out: %s", exc)
 
     if WRAPPER_MODE == "persistent" and DEFAULT_MODEL:
         registry = scan_registry()
@@ -1272,6 +1463,10 @@ async def lifespan(app: FastAPI):
         await stop_engine()
     except RuntimeError as exc:
         log.warning("Shutdown cleanup: %s", exc)
+    try:
+        await _podman_exec("rm", "--ignore", "-f", VISION_SIDECAR_CONTAINER, timeout=PODMAN_TIMEOUT_S)
+    except PodmanTimeout as exc:
+        log.warning("Shutdown cleanup of the vision sidecar timed out: %s", exc)
 
 
 app = FastAPI(title="ai-wrapper", version="1.0.0", lifespan=lifespan)
@@ -2467,6 +2662,8 @@ async def chat_completions(request: Request):
         log.info("Incoming chat request: model=%s msgs=%d roles=%s tools_count=%d",
                  alias, len(msgs), roles, len(body.get("tools") or []))
         body["messages"] = _normalize_messages(body["messages"])
+    if "messages" in body and "mmproj" not in model_args:
+        await _apply_vision_bridge(body, model_args)
     has_tools = bool(model_args.get("supports_tools", "--no-jinja" not in model_args.get("extra", [])))
     if not has_tools:
         for tool_key in ("tools", "tool_choice", "parallel_tool_calls"):
