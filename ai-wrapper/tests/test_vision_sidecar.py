@@ -75,17 +75,17 @@ async def test_plain_text_request_is_untouched():
 
 
 @pytest.mark.asyncio
-async def test_two_images_are_both_described_and_a_missing_data_url_is_400():
+async def test_two_images_are_both_described_and_an_unsupported_scheme_is_400():
     body = _body(IMG, IMG2, question="Comparalos")
     describe = AsyncMock(return_value="d")
     with patch.object(main, "_describe_image", describe):
         await main._apply_vision_bridge(body, {})
     assert describe.await_count == 2
-    body = _body("https://example.com/cat.png")
+    body = _body("file:///etc/passwd")
     with patch.object(main, "_describe_image", AsyncMock(return_value="d")):
         with pytest.raises(HTTPException) as ei:
             await main._apply_vision_bridge(body, {})
-    assert ei.value.status_code == 400 and "data:" in ei.value.detail
+    assert ei.value.status_code == 400 and "data:" in ei.value.detail and "http" in ei.value.detail
 
 
 @pytest.mark.asyncio
@@ -244,3 +244,153 @@ async def test_multi_message_roles_and_other_parts_preserved():
     assert m[0]["content"] == "sys" and m[2]["content"] == "a" and m[1]["content"][2] == other
     assert all(p.get("type") not in ("image_url", "input_image")
                for x in m if isinstance(x["content"], list) for p in x["content"])
+
+
+# ---------- images from http(s) URLs ----------
+
+class _UrlClient:
+    """Fake httpx.AsyncClient GET for _fetch_image_url."""
+
+    def __init__(self, status=200, content=b"PNG", ctype="image/png", chunks=None):
+        self.status, self.content, self.ctype, self.chunks = status, content, ctype, chunks
+        self.urls = []
+
+    def __call__(self, *a, **k):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    def stream(self, method, url, **k):
+        self.urls.append(url)
+        client = self
+
+        class _Resp:
+            status_code = client.status
+            headers = {"content-type": client.ctype}
+
+            async def aiter_bytes(self_inner):
+                for c in (client.chunks or [client.content]):
+                    yield c
+
+        class _Cm:
+            async def __aenter__(s):
+                return _Resp()
+
+            async def __aexit__(s, *a):
+                return False
+        return _Cm()
+
+
+@pytest.mark.asyncio
+async def test_http_url_is_downloaded_and_becomes_a_data_url():
+    client = _UrlClient(content=b"\x89PNGdata")
+    with patch.object(main.httpx, "AsyncClient", client), \
+         patch.object(main, "_host_addrs", AsyncMock(return_value=["93.184.216.34"])):
+        out = await main._fetch_image_url("https://example.com/cat.png")
+    assert out == "data:image/png;base64," + __import__("base64").b64encode(b"\x89PNGdata").decode()
+    assert client.urls == ["https://example.com/cat.png"]
+
+
+@pytest.mark.asyncio
+async def test_url_image_flows_through_the_bridge():
+    client = _UrlClient(content=b"IMG")
+    body = _body("https://example.com/cat.png")
+
+    async def describe(data_url, question):
+        assert data_url.startswith("data:image/png;base64,")
+        return "Un gato"
+    with patch.object(main.httpx, "AsyncClient", client), \
+         patch.object(main, "_host_addrs", AsyncMock(return_value=["93.184.216.34"])), \
+         patch.object(main, "_sidecar_describe", describe), \
+         patch.object(main, "_ensure_vision_sidecar", AsyncMock()):
+        await main._apply_vision_bridge(body, {})
+    assert "Un gato" in body["messages"][0]["content"][1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_private_and_loopback_urls_are_rejected():
+    for host in ("127.0.0.1", "10.0.0.5", "192.168.1.1", "::1", "169.254.169.254"):
+        with patch.object(main, "_host_addrs", AsyncMock(return_value=[host])), \
+             patch.object(main.httpx, "AsyncClient", _UrlClient()):
+            with pytest.raises(HTTPException) as ei:
+                await main._fetch_image_url("http://internal/x.png")
+        assert ei.value.status_code == 400 and "private" in ei.value.detail.lower()
+
+
+@pytest.mark.asyncio
+async def test_large_or_non_image_downloads_are_rejected():
+    with patch.object(main, "_host_addrs", AsyncMock(return_value=["93.184.216.34"])):
+        with patch.object(main.httpx, "AsyncClient", _UrlClient(ctype="text/html")):
+            with pytest.raises(HTTPException) as ei:
+                await main._fetch_image_url("https://example.com/page")
+        assert ei.value.status_code == 400 and "image" in ei.value.detail.lower()
+        big = [b"x" * (1024 * 1024)] * (main.VISION_URL_MAX_BYTES // (1024 * 1024) + 1)
+        with patch.object(main.httpx, "AsyncClient", _UrlClient(chunks=big)):
+            with pytest.raises(HTTPException) as ei:
+                await main._fetch_image_url("https://example.com/big.png")
+        assert ei.value.status_code == 400 and "too large" in ei.value.detail.lower()
+        with patch.object(main.httpx, "AsyncClient", _UrlClient(status=404)):
+            with pytest.raises(HTTPException) as ei:
+                await main._fetch_image_url("https://example.com/missing.png")
+        assert ei.value.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_same_url_is_downloaded_once_because_the_description_is_cached():
+    client = _UrlClient(content=b"IMG")
+    with patch.object(main.httpx, "AsyncClient", client), \
+         patch.object(main, "_host_addrs", AsyncMock(return_value=["93.184.216.34"])), \
+         patch.object(main, "_sidecar_describe", AsyncMock(return_value="gato")), \
+         patch.object(main, "_ensure_vision_sidecar", AsyncMock()):
+        a = await main._describe_image("https://example.com/cat.png", "q1")
+        b = await main._describe_image("https://example.com/cat.png", "q2")
+    assert a == b == "gato" and client.urls == ["https://example.com/cat.png"]
+
+
+class _RedirectClient:
+    def __init__(self, location):
+        self.location = location
+        self.urls = []
+
+    def __call__(self, *a, **k):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    def stream(self, method, url, **k):
+        self.urls.append(url)
+        loc = self.location
+
+        class _Resp:
+            status_code = 302
+            headers = {"location": loc}
+
+        class _Cm:
+            async def __aenter__(s):
+                return _Resp()
+
+            async def __aexit__(s, *a):
+                return False
+        return _Cm()
+
+
+@pytest.mark.asyncio
+async def test_redirect_to_a_private_address_is_refused():
+    client = _RedirectClient("http://127.0.0.1/secret.png")
+
+    async def addrs(host):
+        return ["127.0.0.1"] if host == "127.0.0.1" else ["93.184.216.34"]
+    with patch.object(main.httpx, "AsyncClient", client), \
+         patch.object(main, "_host_addrs", addrs):
+        with pytest.raises(HTTPException) as ei:
+            await main._fetch_image_url("https://example.com/start.png")
+    assert ei.value.status_code == 400 and "private" in ei.value.detail.lower()
+    assert client.urls == ["https://example.com/start.png"]

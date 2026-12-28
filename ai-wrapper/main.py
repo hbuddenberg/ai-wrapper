@@ -8,6 +8,8 @@ strict VRAM isolation (only one engine runs at a time).
 import asyncio
 import base64
 import hashlib
+import ipaddress
+import socket
 import collections
 import contextlib
 import json
@@ -17,6 +19,7 @@ import re
 import secrets
 import shutil
 import sys
+from urllib.parse import urljoin, urlsplit
 import tempfile
 import time
 import tomllib
@@ -773,6 +776,11 @@ _vision_sidecar_started = False
 _vision_sidecar_last_used: float | None = None
 _vision_sidecar_lock = asyncio.Lock()
 
+# Images given as http(s) URLs are downloaded by the wrapper (never by the model).
+VISION_URL_MAX_BYTES = int(_env_number("VISION_URL_MAX_BYTES", 10 * 1024 * 1024))
+VISION_URL_TIMEOUT_S = 20.0
+VISION_ALLOW_PRIVATE_URLS = os.getenv("VISION_ALLOW_PRIVATE_URLS", "off").lower() in ("1", "on", "true")
+
 
 def _sidecar_run_args(entry: dict, total_mib: int | None, reserve_mib: int) -> list[str]:
     """podman run args for the sidecar: same image and engine network, CPU only."""
@@ -869,6 +877,75 @@ async def _sidecar_describe(url: str, question: str) -> str:
         raise HTTPException(503, f"Vision sidecar unreachable: {exc}") from exc
 
 
+async def _host_addrs(host: str) -> list[str]:
+    """IP addresses a host resolves to (to refuse internal targets: SSRF guard)."""
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    return [info[4][0] for info in infos]
+
+
+def _ip_is_private(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+            or ip.is_multicast or ip.is_unspecified)
+
+
+async def _check_image_url(url: str) -> str:
+    """Validate an http(s) image URL (scheme + not a private/loopback target); returns url."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise HTTPException(400, f"image URL must be http(s): {url[:80]!r}")
+    if VISION_ALLOW_PRIVATE_URLS:
+        return url
+    try:
+        addrs = await _host_addrs(parts.hostname)
+    except OSError as exc:
+        raise HTTPException(400, f"image URL host does not resolve: {parts.hostname!r}") from exc
+    if not addrs or any(_ip_is_private(a) for a in addrs):
+        raise HTTPException(
+            400, f"image URL points to a private/loopback address ({parts.hostname!r}); "
+                 f"refused (set VISION_ALLOW_PRIVATE_URLS=on to allow internal services)")
+    return url
+
+
+async def _fetch_image_url(url: str) -> str:
+    """Download an http(s) image (<= VISION_URL_MAX_BYTES, image/* content type, at most
+    3 redirects each re-validated) and return it as a data: URL."""
+    cur = url
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(VISION_URL_TIMEOUT_S),
+                                     follow_redirects=False) as client:
+            for _hop in range(3):
+                await _check_image_url(cur)
+                async with client.stream("GET", cur) as r:
+                    if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+                        cur = urljoin(cur, r.headers["location"])
+                        continue
+                    if r.status_code != 200:
+                        raise HTTPException(502, f"image URL returned HTTP {r.status_code}")
+                    ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    if not ctype.startswith("image/"):
+                        raise HTTPException(
+                            400, f"image URL is not an image (Content-Type {ctype or 'missing'})")
+                    buf = bytearray()
+                    async for chunk in r.aiter_bytes():
+                        buf.extend(chunk)
+                        if len(buf) > VISION_URL_MAX_BYTES:
+                            raise HTTPException(
+                                400, f"image too large (> {VISION_URL_MAX_BYTES // (1024 * 1024)} MiB)")
+                    return (f"data:{ctype};base64," + base64.b64encode(bytes(buf)).decode())
+            raise HTTPException(400, "image URL redirected too many times")
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"could not download image URL: {exc}") from exc
+
+
 async def _describe_image(url: str, question: str) -> str:
     """Cached description of one image (data URL); identical images are asked once."""
     global _vision_sidecar_last_used
@@ -877,7 +954,8 @@ async def _describe_image(url: str, question: str) -> str:
         _vision_cache.move_to_end(key)
         return _vision_cache[key]
     await _ensure_vision_sidecar()
-    desc = await _sidecar_describe(url, question)
+    source = url if url.startswith("data:") else await _fetch_image_url(url)
+    desc = await _sidecar_describe(source, question)
     _vision_cache[key] = desc
     while len(_vision_cache) > VISION_CACHE_SIZE:
         _vision_cache.popitem(last=False)
@@ -909,10 +987,10 @@ async def _apply_vision_bridge(body: dict, model_args: dict) -> bool:
                 continue
             io = part.get("image_url", part.get("input_image"))
             url = io if isinstance(io, str) else (io or {}).get("url", "")
-            if not isinstance(url, str) or not url.startswith("data:"):
+            if not isinstance(url, str) or not (url.startswith("data:") or url.startswith("http://")
+                                                or url.startswith("https://")):
                 raise HTTPException(
-                    400, "image_url must be a data: URL for a model without vision "
-                         "(the vision sidecar cannot fetch external URLs)")
+                    400, "image_url must be a data: URL or an http(s) URL for a model without vision")
             desc = await _describe_image(url, question)
             parts.append({"type": "text",
                           "text": "[Imagen adjunta descrita por un modelo de visión; el modelo "
