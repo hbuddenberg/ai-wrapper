@@ -18,7 +18,7 @@ with qwen4-35b-a3b-gsq-iq3xxs, bench against Betelgeuse; integrate into ai-wrapp
 - [ ] T1 (S3,S6): llama-ingx/ Dockerfile (sudoingX/llama.cpp qwen4-rtx3060, sm_86) + local build + spike start/bench — inline
 - [ ] T2 (S1,S5,S6): llama-strata/ (Niko1221/Strata) image + spike — inline
 - [ ] T3 (S1,S5,S6): llama-rstrata/ (RustingStrata) image + spike — inline
-- [ ] T5 (S6,S8): bench table vs Betelgeuse (decode/prefill t/s, VRAM, RAM, load time) recorded in Log
+- [x] T5 (S6,S8): bench table vs Betelgeuse recorded (L30) — winner: strata compact
 - [ ] T6 (S2,S6): config.toml dialect adapter in ai-wrapper for the winners (tests for existing engines' commands unchanged) — pending T5
 - [x] T7 (S2,L10-L12): llama-switch engine dialects (rstrata, seppia, strata, ingx) + optional [model] image + per-engine quadlet extras, tests; deploy to ~/llama-cpp with .bak — worker
 - [ ] T8 (S6,S8,L12): spike aliases in ~/models (<model>@<engine>) and run them through the gpu-viz battery; T1-T5 numbers come from there
@@ -53,3 +53,15 @@ with qwen4-35b-a3b-gsq-iq3xxs, bench against Betelgeuse; integrate into ai-wrapp
 - L28: strata Compact benched — BEST so far: decode median 61.46 t/s [60.16,61.46,62.2], TTFT 0.07 s, prefill 1959.1 t/s (14.5k tok, 7.4 s), peak VRAM 11345 MiB, ctr mem 7471 MiB, min MemAvailable 2760 MiB, load 639 s (first launch: pack verify + tune). Needed: tokenizer/ files beside the .strata pack (downloaded from HF, sha256-verified); STRATA_SET words must be KEY=VALUE so extra=[] (Strata plans RAM itself). Caveat: Compact pack quality = 89.3% next-token match vs 97.6% Ultra (official numbers). Ranking so far: strata-compact 61.5 > rstrata-mtp0 38.6 > ingx-mtp0 23.5. Basalt next (pack re-download).
 - [x] ~~T9~~ dropped (L29)
 - L29: User: "quital basalt tambien porque no esra hecho oara 3060" — Basalt eliminated entirely (the sm_86 forks exist upstream but user judged them not built for this card; the ildargiv fork also required 32 GB RAM and a 33.65 GiB own pack). Removed: llama-basalt/, llama-basalt-next/, llama-basalt-3060/ Dockerfiles (kept in git history), model dir, pack download and the -3060 build job. T9 closed as dropped.
+- L30: T5 DONE — final spike table (qwen4-35b GSQ, 32768 ctx, bench.py mediana de 3, api-key auth, guard 500/400 MiB):
+
+  | engine / variant | decode t/s | prefill t/s | TTFT s | peak VRAM MiB | peak ctr mem MiB | load s |
+  |---|---|---|---|---|---|---|
+  | **strata compact** (mtp) | **61.46** [60.2,61.5,62.2] | **1959.1** | 0.07 | 11345 | 7471 | 639 (tune) |
+  | rstrata mtp0 | 38.59 [36.8,38.6,39.1] | 667.5 | 0.13 | 11469 | 1441 | 44 |
+  | rstrata mtp1 | 25.23 | 501.7 | 0.23 | 11509 | 2759 | 2561 (nvrtc) |
+  | ingx mtp0 | 23.45 [16.3,23.5,29.0] | 180.8 | 0.43 | 8167 | 9233 | 35 |
+  | ingx mtp1 | 18.50 | 156.6 | 0.47 | 8787 | 6083 | 34 |
+  | **betelgeuse dflash2 (baseline)** | 21.93 [20.7,21.9,22.8] | 471.4 | 0.62 | 9629 | 8327 | 34 |
+
+  Winner: Strata 0.2.45 Compact pack — 2.8x Betelgeuse decode, 4.2x prefill, at 89.3% next-token quality (pack trade-off). rstrata mtp0 second (best RAM footprint 1.4 GB). Seppia not viable (L24), Basalt dropped by user (L29). All bench raw lines in engine-spike/results.jsonl.
