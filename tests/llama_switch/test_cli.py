@@ -217,3 +217,14 @@ def test_engine_comes_from_parsed_model_table(home):
     assert lines[0] == "switch → alias=gemma engine=llama-cuda"
     assert lines[-1] == "engine: active — sirviendo gemma en :5123 (engine llama-cuda)"
     assert "Image=ghcr.io/hbuddenberg/llama-cuda:latest\n" in unit.read_text()
+
+
+def test_symlinked_unit_is_written_through(home, tmp_path):
+    h, unit, _, _ = home
+    real = tmp_path / "real.container"
+    real.write_text(unit.read_text())
+    unit.unlink()
+    unit.symlink_to(real)
+    assert run(home, "--set", "gemma").returncode == 0
+    assert unit.is_symlink()
+    assert "/models/gemma/" in real.read_text()

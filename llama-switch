@@ -104,7 +104,7 @@ if [ "${1:-}" = "--set" ] || [ "${2:-}" = "--set" ]; then
     # Join the isolated network so ai-wrapper can reach the quadlet engine by name.
     grep -q "^Network=" "$NEW" || sed -i "s|^\[Container\]|\[Container\]\nNetwork=nuc-infra_ai-isolated-net|" "$NEW"
     cp "$UNIT" "$UNIT.bak"
-    mv -f "$NEW" "$UNIT"
+    mv -f "$NEW" "$(readlink -f "$UNIT")"  # write through a symlinked unit like the old sed/cp did
 
     # ai-wrapper may own a container with the same name; release it first so
     # the systemd quadlet can start its own container on port 5123.
