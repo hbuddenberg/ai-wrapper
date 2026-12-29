@@ -1,0 +1,14 @@
+[model]
+alias = "qwen4-35b-a3b-gsq-iq3xxs-seppia"
+engine = "llama-seppia"
+file = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+image = "localhost/llama-seppia:spike"
+
+[args]
+ctx_size = 32768
+load_timeout = 1800
+default_max_tokens = 4096
+supports_reasoning = true
+supports_reasoning_effort = false
+supports_tools = true
+extra = ["--ple-path", "/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", "--ple-io", "direct", "--vram-budget", "12gb", "--spill-mode", "hybrid", "--quant", "kv=int8", "--embed-host", "on", "--drafter", "mtp", "--draft-tokens", "3"]

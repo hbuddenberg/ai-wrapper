@@ -1,0 +1,16 @@
+[model]
+alias = "qwen4-35b-a3b-gsq-iq3xxs-ingx"
+engine = "llama-ingx"
+file = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+image = "localhost/llama-ingx:spike"
+
+[args]
+ctx_size = 32768
+load_timeout = 1800
+default_max_tokens = 4096
+supports_reasoning = true
+supports_reasoning_effort = false
+supports_tools = true
+n_gpu_layers = 99
+flash_attn = true
+extra = ["--ple", "/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", "-ctk", "f16", "-ctv", "f16", "--parallel", "1", "--fit", "off", "--jinja", "-bs", "-t", "4", "-cmoe", "-lm", "mmap", "-lzm", "on", "--moe-cache-mib", "5000", "--moe-cache-cpu-share", "0", "--spec-type", "draft-mtp", "--spec-draft-n-max", "4"]

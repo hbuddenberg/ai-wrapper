@@ -1,0 +1,16 @@
+[model]
+alias = "qwen4-35b-a3b-gsq-iq3xxs-strata"
+engine = "llama-strata"
+file = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+image = "localhost/llama-strata:spike"
+# Strata container settings (upstream docs/DOCKER.md); experts mmapped, not pinned (15 GiB host)
+env = { FAMILY = "qwen4-35b-a3b", KV = "int8", DRAFTING = "mtp", STRATA_RTX30_Q4_EXACT = "1" }
+
+[args]
+ctx_size = 32768
+load_timeout = 3600
+default_max_tokens = 4096
+supports_reasoning = true
+supports_reasoning_effort = false
+supports_tools = true
+extra = ["--mmap-experts"]

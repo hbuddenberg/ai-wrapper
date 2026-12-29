@@ -1,0 +1,14 @@
+[model]
+alias = "qwen4-35b-a3b-gsq-iq3xxs-rstrata"
+engine = "llama-rstrata"
+file = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+image = "localhost/llama-rstrata:spike"
+
+[args]
+ctx_size = 32768
+load_timeout = 1800
+default_max_tokens = 4096
+supports_reasoning = true
+supports_reasoning_effort = false
+supports_tools = true
+extra = ["--ple", "/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", "--ple-rows", "disk", "--kv", "q8", "--mtp", "1", "--vram-margin", "512", "--threads", "4"]
