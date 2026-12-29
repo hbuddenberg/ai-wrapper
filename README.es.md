@@ -54,6 +54,18 @@ llama-switch --set ornith-1.0-9b-heretic-mtp atomic  # orden clásico equivalent
 - Se niega si el motor está ocupado (health check primero). Backup `.bak`
   antes de editar.
 - `--set <engine>` persiste la elección en el config.toml del modelo.
+- Los dialectos por engine viven en `llama_switch_render.py` (junto al
+  script): flags de llama-server para `llama-*` (tom/atomic/bonsai/cuda/bel/
+  ingx); `rustingstrata serve` (rstrata), `seppia serve` (seppia) y
+  `Exec=run` por variables de entorno (strata). Solo `ctx_size` y `extra`
+  pasan a los engines no-llama (`mmproj` se ignora con aviso; en strata
+  `extra` se vuelve `STRATA_SET`).
+- Opcional `[model] image = "..."` reemplaza `Image=` (default
+  `ghcr.io/hbuddenberg/<engine>:latest`); `[model] env = { K = "v" }` agrega
+  líneas `Environment=`. Las líneas propias del engine (volumen de caché en
+  `~/.cache/llama-engine/<engine>`, `Ulimit`/`ShmSize` de strata) van en un
+  bloque gestionado `# >>> llama-switch engine extras` dentro de
+  `[Container]`, que se borra al volver a un engine llama-server.
 
 ### `llama-bench` — benchmark vía tailnet
 

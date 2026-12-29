@@ -1,0 +1,253 @@
+"""llama_switch_render: per-engine dialects + quadlet unit update (T7, S2)."""
+import shlex
+import tomllib
+from pathlib import Path
+
+import pytest
+
+import llama_switch_render as r
+
+REPO = Path(__file__).resolve().parents[2]
+BEL_CFG = REPO / "llama-betelgeuse" / "qwen4-35b-a3b.config.toml"
+
+CUDA_TOML = """
+[model]
+alias  = "gemma-4-12b-it-heretic"
+engine = "llama-cuda"
+file   = "gemma.gguf"
+
+[args]
+ctx_size     = 32768
+n_gpu_layers = 99
+flash_attn   = true
+mmproj       = "mmproj-F16.gguf"
+cache_type_k = "q8_0"
+cache_type_v = "q8_0"
+batch_size   = 1024
+ubatch_size  = 256
+load_timeout = 600
+default_max_tokens = 4096
+supports_tools = true
+stop = ["<|im_end|>"]
+extra = ["--jinja", "--chat-template", "chatml one"]
+"""
+
+
+def old_exec(cfg, api_key=None):
+    """Oracle: the heredoc llama-switch used before T7 (copied verbatim) + bash api-key append."""
+    m = cfg['model']; a = cfg.get('args', {})
+    parts = ['llama-server', '-m', f'/models/{m["alias"]}/{m["file"]}', '--host', '0.0.0.0', '--port', '8080']
+    parts += ['-c', str(a.get('ctx_size', 65536))]
+    parts += ['-ngl', str(a.get('n_gpu_layers', 99))]
+    if a.get('flash_attn'): parts.append('--flash-attn on')
+    if a.get('load_timeout'): parts += ['--timeout', str(a['load_timeout'])]
+    if a.get('mmproj'): parts += ['--mmproj', f'/models/{m["alias"]}/{a["mmproj"]}']
+    for k, v in [('cache_type_k', '--cache-type-k'), ('cache_type_v', '--cache-type-v')]:
+        if a.get(k): parts += [v, str(a[k])]
+    if a.get('batch_size'): parts += ['--batch-size', str(a['batch_size'])]
+    if a.get('ubatch_size'): parts += ['--ubatch-size', str(a['ubatch_size'])]
+    for extra in a.get('extra', []):
+        parts.append(shlex.quote(extra))
+    out = ' '.join(parts)
+    if api_key:
+        out = f"{out} --api-key {api_key}"
+    return out
+
+
+def cfg_of(text):
+    return tomllib.loads(text)
+
+
+def seed(engine, extra_model="", args='ctx_size = 16384\nextra = ["--threads", "4"]'):
+    return cfg_of(f"""
+[model]
+alias  = "q4-{engine}"
+engine = "{engine}"
+file   = "q4.gguf"
+{extra_model}
+
+[args]
+{args}
+""")
+
+
+# ---------- regression: llama-server engines byte-identical ----------
+
+@pytest.mark.parametrize("key", [None, "sk-test-123"])
+def test_betelgeuse_exec_identical_to_old_heredoc(key):
+    cfg = tomllib.loads(BEL_CFG.read_text())
+    got = r.render(cfg, "qwen4-35b-a3b", key)
+    assert got.exec == old_exec(cfg, key)
+    assert got.engine == "llama-betelgeuse"
+    assert got.image == "ghcr.io/hbuddenberg/llama-betelgeuse:latest"
+    assert got.extras == []
+    assert got.warnings == []
+
+
+@pytest.mark.parametrize("engine", ["llama-cuda", "llama-tom", "llama-atomic", "llama-bonsai", "llama-ingx"])
+@pytest.mark.parametrize("key", [None, "sk-test-123"])
+def test_llama_cuda_style_exec_identical(engine, key):
+    cfg = cfg_of(CUDA_TOML.replace('"llama-cuda"', f'"{engine}"'))
+    got = r.render(cfg, "gemma-4-12b-it-heretic", key)
+    assert got.exec == old_exec(cfg, key)
+    assert got.image == f"ghcr.io/hbuddenberg/{engine}:latest"
+    assert got.extras == []
+    assert got.warnings == []
+
+
+def test_llama_cuda_frozen_string():
+    cfg = cfg_of(CUDA_TOML)
+    assert r.render(cfg, "gemma-4-12b-it-heretic", "K").exec == (
+        "llama-server -m /models/gemma-4-12b-it-heretic/gemma.gguf --host 0.0.0.0 --port 8080 "
+        "-c 32768 -ngl 99 --flash-attn on --timeout 600 --mmproj /models/gemma-4-12b-it-heretic/mmproj-F16.gguf "
+        "--cache-type-k q8_0 --cache-type-v q8_0 --batch-size 1024 --ubatch-size 256 "
+        "--jinja --chat-template 'chatml one' --api-key K"
+    )
+
+
+def test_minimal_llama_defaults():
+    cfg = cfg_of('[model]\nalias="a"\nengine="llama-cuda"\nfile="f.gguf"\n')
+    assert r.render(cfg, "a").exec == old_exec(cfg)
+
+
+# ---------- image override + env ----------
+
+def test_image_override_and_env_on_llama_engine():
+    cfg = seed("llama-ingx", 'image = "localhost/llama-ingx:spike"\nenv = { INGX_ENV = "deep" }')
+    got = r.render(cfg, "q4-llama-ingx")
+    assert got.image == "localhost/llama-ingx:spike"
+    assert got.exec == ("llama-server -m /models/q4-llama-ingx/q4.gguf --host 0.0.0.0 --port 8080 "
+                        "-c 16384 -ngl 99 --threads 4")
+    assert got.extras == ["Environment=INGX_ENV=deep"]
+
+
+# ---------- new dialects ----------
+
+def test_rstrata_dialect():
+    cfg = seed("llama-rstrata", 'image = "localhost/llama-rstrata:spike"',
+               'ctx_size = 32768\nn_gpu_layers = 99\nflash_attn = true\ncache_type_k = "q8_0"\n'
+               'default_max_tokens = 4096\nsupports_tools = true\nextra = ["--kv", "q8", "--mtp"]')
+    got = r.render(cfg, "q4-llama-rstrata", "sk-1")
+    assert got.engine == "llama-rstrata"
+    assert got.image == "localhost/llama-rstrata:spike"
+    assert got.exec == ("rustingstrata serve --gpu --backend cuda --model /models/q4-llama-rstrata/q4.gguf "
+                        "--ctx 32768 --addr 0.0.0.0:8080 --alias q4-llama-rstrata --kv q8 --mtp --api-key sk-1")
+    assert got.extras == ["Volume=%h/.cache/llama-engine/llama-rstrata:/cache:z"]
+    assert got.warnings == []
+
+
+def test_rstrata_default_image_and_no_key():
+    got = r.render(seed("llama-rstrata"), "q4-llama-rstrata")
+    assert got.image == "ghcr.io/hbuddenberg/llama-rstrata:latest"
+    assert got.exec == ("rustingstrata serve --gpu --backend cuda --model /models/q4-llama-rstrata/q4.gguf "
+                        "--ctx 16384 --addr 0.0.0.0:8080 --alias q4-llama-rstrata --threads 4")
+
+
+def test_seppia_dialect_mmproj_warns():
+    cfg = seed("llama-seppia", 'image = "localhost/llama-seppia:spike"',
+               'ctx_size = 8192\nmmproj = "mm.gguf"\nextra = ["--vram-budget", "11gb"]')
+    got = r.render(cfg, "q4-llama-seppia", "sk-2", cache_root="/c")
+    assert got.image == "localhost/llama-seppia:spike"
+    assert got.exec == ("seppia serve /models/q4-llama-seppia/q4.gguf --ctx 8192 --host 0.0.0.0 --port 8080 "
+                        "--model-id q4-llama-seppia --vram-budget 11gb --api-key sk-2")
+    assert got.extras == ["Volume=/c/llama-seppia:/cache:z"]
+    assert got.warnings == ["WARN: mmproj ignorado para engine llama-seppia (solo llama-server)"]
+
+
+def test_strata_dialect_env_driven():
+    cfg = seed("llama-strata", 'image = "localhost/llama-strata:spike"\n'
+               'env = { FAMILY = "qwen4", MODEL = "IQ3_XXS", KV = "int8", DRAFTING = "off" }',
+               'ctx_size = 32768\nn_gpu_layers = 99\nextra = ["moe_cache_mib=2400", "threads=4"]')
+    got = r.render(cfg, "q4-llama-strata", "sk-3")
+    assert got.image == "localhost/llama-strata:spike"
+    assert got.exec == "run"
+    assert got.extras == [
+        "Volume=%h/.cache/llama-engine/llama-strata:/data:z",
+        "Ulimit=memlock=-1:-1",
+        "ShmSize=2g",
+        "StopTimeout=120",
+        "Environment=MODEL_PATH=/models/q4-llama-strata/q4.gguf",
+        "Environment=CONTEXT=32768",
+        "Environment=PORT=8080",
+        'Environment="STRATA_SET=moe_cache_mib=2400 threads=4"',
+        "Environment=API_KEY=sk-3",
+        "Environment=FAMILY=qwen4",
+        "Environment=MODEL=IQ3_XXS",
+        "Environment=KV=int8",
+        "Environment=DRAFTING=off",
+    ]
+
+
+def test_strata_env_overrides_derived():
+    cfg = seed("llama-strata", 'env = { MODEL_PATH = "/models/q4-llama-strata", STRATA_SET = "a=1" }',
+               "ctx_size = 4096")
+    got = r.render(cfg, "q4-llama-strata")
+    assert got.image == "ghcr.io/hbuddenberg/llama-strata:latest"
+    env = [x for x in got.extras if x.startswith("Environment")]
+    assert env == ["Environment=MODEL_PATH=/models/q4-llama-strata", "Environment=CONTEXT=4096",
+                   "Environment=PORT=8080", "Environment=STRATA_SET=a=1"]
+
+
+# ---------- update_unit ----------
+
+UNIT = """[Unit]
+Description=llama.cpp server (old, engine llama-cuda)
+
+[Container]
+Network=nuc-infra_ai-isolated-net
+Image=ghcr.io/hbuddenberg/llama-cuda:latest
+ContainerName=llama-engine
+PublishPort=5123:8080
+AddDevice=nvidia.com/gpu=all
+SecurityLabelDisable=true
+Volume=/var/home/hbuddenberg/models:/models:ro
+Exec=llama-server -m /models/old/old.gguf
+
+[Service]
+# engine swaps are driven by llama-switch / ai-wrapper
+# no auto restart
+Restart=no
+"""
+
+
+def test_update_unit_strata_inserts_block_then_back_to_llama_removes_it():
+    strata = r.render(seed("llama-strata", 'image = "localhost/llama-strata:spike"'), "q4-llama-strata", "k")
+    out = r.update_unit(UNIT, strata, "q4-llama-strata")
+    block = "\n".join(["# >>> llama-switch engine extras", *strata.extras, "# <<< llama-switch engine extras"])
+    expected = (UNIT
+                .replace("Description=llama.cpp server (old, engine llama-cuda)",
+                         "Description=llama.cpp server (q4-llama-strata, engine llama-strata)")
+                .replace("Image=ghcr.io/hbuddenberg/llama-cuda:latest", "Image=localhost/llama-strata:spike")
+                .replace("Exec=llama-server -m /models/old/old.gguf", "Exec=run\n" + block))
+    assert out == expected
+    assert r.update_unit(out, strata, "q4-llama-strata") == out  # idempotent
+
+    rst = r.render(seed("llama-rstrata"), "q4-llama-rstrata")
+    out2 = r.update_unit(out, rst, "q4-llama-rstrata")
+    assert out2.count("# >>> llama-switch engine extras") == 1
+    assert out2.count("# <<< llama-switch engine extras") == 1
+    assert "Ulimit=" not in out2
+    assert "Volume=%h/.cache/llama-engine/llama-rstrata:/cache:z" in out2
+
+    cuda = r.render(cfg_of(CUDA_TOML), "gemma-4-12b-it-heretic")
+    back = r.update_unit(out2, cuda, "gemma-4-12b-it-heretic")
+    assert back == (UNIT
+                    .replace("(old, engine llama-cuda)", "(gemma-4-12b-it-heretic, engine llama-cuda)")
+                    .replace("Exec=llama-server -m /models/old/old.gguf", "Exec=" + cuda.exec))
+
+
+def test_update_unit_llama_without_block_only_touches_three_lines():
+    cuda = r.render(cfg_of(CUDA_TOML), "gemma-4-12b-it-heretic")
+    out = r.update_unit(UNIT, cuda, "gemma-4-12b-it-heretic")
+    old_lines, new_lines = UNIT.splitlines(), out.splitlines()
+    assert len(old_lines) == len(new_lines)
+    changed = [n for o, n in zip(old_lines, new_lines) if o != n]
+    assert changed == ["Description=llama.cpp server (gemma-4-12b-it-heretic, engine llama-cuda)",
+                       "Exec=" + cuda.exec]
+    assert r.update_unit(out, cuda, "gemma-4-12b-it-heretic") == out
+
+
+def test_host_dirs_expand_home():
+    got = r.render(seed("llama-seppia"), "q4-llama-seppia")
+    assert r.host_dirs(got, "/home/u") == ["/home/u/.cache/llama-engine/llama-seppia"]
+    assert r.host_dirs(r.render(cfg_of(CUDA_TOML), "g"), "/home/u") == []
