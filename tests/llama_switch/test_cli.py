@@ -172,3 +172,48 @@ def test_unknown_engine_exits_1_and_changes_nothing(home):
     assert p.stdout == "ERROR: engine inválido 'foo' (usá tom/atomic/bonsai/cuda/bel/ingx/rstrata/seppia/strata)\n"
     assert cfg.read_text() == before_cfg and unit.read_text() == before_unit
     assert not calls.exists()
+
+
+# ---------- verifier fixes (D1-D3, advisories) ----------
+
+def _snapshot(h, unit):
+    bak = unit.parent / "llama-engine.container.bak"
+    return unit.read_text(), bak.read_text() if bak.exists() else None, sorted(
+        str(p.relative_to(h)) for p in h.rglob("*"))
+
+
+@pytest.mark.parametrize("cfg", [
+    CUDA_CFG.replace('file   = "g.gguf"', "file = "),          # D1: malformed toml
+    CUDA_CFG.replace('alias  = "gemma"\n', ""),                # D3: no [model] alias
+])
+def test_failing_render_changes_nothing(home, cfg):
+    h, unit, _, calls = home
+    (h / "models/gemma/config.toml").write_text(cfg)
+    (unit.parent / "llama-engine.container.bak").write_text("PREVIOUS BAK\n")
+    before = _snapshot(h, unit)
+    p = run(home, "--set", "gemma")
+    assert p.returncode == 1
+    assert "switch →" not in p.stdout
+    assert p.stderr.startswith("ERROR: ")
+    assert _snapshot(h, unit) == before
+    assert not calls.exists()  # no podman rm / daemon-reload / restart
+
+
+def test_empty_api_key_file_emits_no_api_key(home):
+    h, unit, _, _ = home
+    (h / "llama-cpp/api-key").write_text("\n")
+    p = run(home, "--set", "gemma")
+    assert p.returncode == 0, p.stderr
+    assert ("Exec=llama-server -m /models/gemma/g.gguf --host 0.0.0.0 --port 8080 -c 8192 -ngl 99 "
+            "--flash-attn on --mmproj /models/gemma/mm.gguf --jinja\n") in unit.read_text()
+
+
+def test_engine_comes_from_parsed_model_table(home):
+    h, unit, _, _ = home
+    (h / "models/gemma/config.toml").write_text(CUDA_CFG + '\n[bench]\nengine = "other"\n')
+    p = run(home, "--set", "gemma")
+    assert p.returncode == 0, p.stderr
+    lines = p.stdout.splitlines()
+    assert lines[0] == "switch → alias=gemma engine=llama-cuda"
+    assert lines[-1] == "engine: active — sirviendo gemma en :5123 (engine llama-cuda)"
+    assert "Image=ghcr.io/hbuddenberg/llama-cuda:latest\n" in unit.read_text()

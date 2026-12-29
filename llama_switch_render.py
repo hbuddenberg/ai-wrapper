@@ -7,7 +7,7 @@ Stdlib only (python3.11+ tomllib). Engine dialects:
   llama-seppia    seppia serve <gguf> --ctx ... --host 0.0.0.0 --port 8080 --model-id ...
   llama-strata    Exec=run; settings via Environment= (MODEL_PATH, CONTEXT, PORT, STRATA_SET, API_KEY)
 
-config.toml keys (all optional beyond model.alias/engine/file):
+config.toml keys (model.alias/engine/file are required; the rest optional):
 
   [model] image = "localhost/llama-x:spike"   Image= override (default ghcr.io/hbuddenberg/<engine>:latest)
   [model] env   = { K = "v" }                 Environment= lines, any engine (strata: overrides derived vars)
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -87,7 +88,7 @@ def render(cfg: dict, alias: str, api_key: str | None = None, cache_root: str = 
     m = cfg['model']
     a = cfg.get('args', {})
     engine = m['engine']
-    model_alias = m.get('alias', alias)
+    model_alias = m['alias']  # required, like the pre-T7 heredoc (no folder-name fallback)
     image = m.get('image') or f'ghcr.io/hbuddenberg/{engine}:latest'
     user_env = dict(m.get('env', {}))
     warnings: list[str] = []
@@ -122,13 +123,21 @@ def render(cfg: dict, alias: str, api_key: str | None = None, cache_root: str = 
 
 
 def update_unit(text: str, rendered: Rendered, alias: str) -> str:
-    """Replace Image=/Exec=/Description= and the managed extras block; leave every other line alone."""
+    """Replace Image=/Exec=/Description= and the managed extras block; leave every other line alone.
+
+    An unterminated block (no BLOCK_END) ends at the next section header. Raises ValueError when the
+    unit has no [Container] section.
+    """
     out: list[str] = []
     in_block = False
     for line in text.splitlines():
         if in_block:
-            in_block = line != BLOCK_END
-            continue
+            if line == BLOCK_END:
+                in_block = False
+                continue
+            if not line.startswith('['):
+                continue
+            in_block = False
         if line == BLOCK_BEGIN:
             in_block = True
             continue
@@ -140,9 +149,11 @@ def update_unit(text: str, rendered: Rendered, alias: str) -> str:
             line = f'Description=llama.cpp server ({alias}, engine {rendered.engine})'
         out.append(line)
 
+    start = next((i for i, l in enumerate(out) if l.strip() == '[Container]'), None)
+    if start is None:
+        raise ValueError('unit sin sección [Container]')
     if rendered.extras:
         block = [BLOCK_BEGIN, *rendered.extras, BLOCK_END]
-        start = next(i for i, l in enumerate(out) if l.strip() == '[Container]')
         end = next((i for i in range(start + 1, len(out)) if out[i].startswith('[')), len(out))
         while end > start + 1 and not out[end - 1].strip():
             end -= 1
@@ -160,24 +171,40 @@ def host_dirs(rendered: Rendered, home: str) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
-    """llama_switch_render.py <config.toml> <unit> <alias> [api-key-file]"""
-    cfg_path, unit_path, alias = argv[1:4]
-    key_file = argv[4] if len(argv) > 4 else ''
-    with open(cfg_path, 'rb') as f:
-        cfg = tomllib.load(f)
-    api_key = None
-    if key_file and os.path.isfile(key_file):
-        with open(key_file) as f:
-            api_key = f.read().rstrip('\n') or None
-    rendered = render(cfg, alias, api_key)
+    """llama_switch_render.py <config.toml> <unit> <alias> <api-key-file> <out>
+
+    Renders the updated unit into <out> (the unit itself is never written) and prints
+    ENGINE=<engine> for the caller to eval. On any error: "ERROR: ..." on stderr, rc 1, no <out>.
+    """
+    cfg_path, unit_path, alias, key_file, out_path = argv[1:6]
+    try:
+        with open(cfg_path, 'rb') as f:
+            cfg = tomllib.load(f)
+        api_key = None
+        if key_file and os.path.isfile(key_file):
+            with open(key_file) as f:
+                api_key = f.read().rstrip('\n') or None  # empty file: no --api-key at all
+        rendered = render(cfg, alias, api_key)
+        with open(unit_path) as f:
+            text = f.read()
+        try:
+            new_text = update_unit(text, rendered, alias)
+        except ValueError as e:
+            raise ValueError(f'{e}: {unit_path}') from None
+    except KeyError as e:
+        print(f'ERROR: {cfg_path}: falta la clave {e}', file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as e:  # tomllib.TOMLDecodeError is a ValueError
+        print(f'ERROR: {e}', file=sys.stderr)
+        return 1
     for w in rendered.warnings:
         print(w, file=sys.stderr)
     for d in host_dirs(rendered, os.path.expanduser('~')):
         os.makedirs(d, exist_ok=True)
-    with open(unit_path) as f:
-        text = f.read()
-    with open(unit_path, 'w') as f:
-        f.write(update_unit(text, rendered, alias))
+    with open(out_path, 'w') as f:
+        f.write(new_text)
+    shutil.copymode(unit_path, out_path)
+    print(f'ENGINE={shlex.quote(rendered.engine)}')
     return 0
 
 

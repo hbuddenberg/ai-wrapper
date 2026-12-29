@@ -94,12 +94,17 @@ if [ "${1:-}" = "--set" ] || [ "${2:-}" = "--set" ]; then
         exit 2
     fi
 
+    # Render first (Image=/Exec=/Description= + per-engine extras block from config.toml, key from
+    # ~/llama-cpp/api-key) into a temp file next to the unit: a failing render leaves unit and .bak untouched.
+    NEW="$UNIT.llama-switch.new"
+    render_out=$(python3 -I "$RENDER_PY" "$dir/config.toml" "$UNIT" "$alias" ~/llama-cpp/api-key "$NEW") || exit 1
+    eval "$render_out"   # ENGINE=<[model].engine as parsed by tomllib>
+
     echo "switch → alias=$alias engine=$ENGINE"
-    cp "$UNIT" "$UNIT.bak"
     # Join the isolated network so ai-wrapper can reach the quadlet engine by name.
-    grep -q "^Network=" "$UNIT" || sed -i "s|^\[Container\]|\[Container\]\nNetwork=nuc-infra_ai-isolated-net|" "$UNIT"
-    # Image=/Exec=/Description= + per-engine extras block from config.toml (key from ~/llama-cpp/api-key).
-    python3 -I "$RENDER_PY" "$dir/config.toml" "$UNIT" "$alias" ~/llama-cpp/api-key
+    grep -q "^Network=" "$NEW" || sed -i "s|^\[Container\]|\[Container\]\nNetwork=nuc-infra_ai-isolated-net|" "$NEW"
+    cp "$UNIT" "$UNIT.bak"
+    mv -f "$NEW" "$UNIT"
 
     # ai-wrapper may own a container with the same name; release it first so
     # the systemd quadlet can start its own container on port 5123.

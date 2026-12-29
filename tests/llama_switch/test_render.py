@@ -251,3 +251,49 @@ def test_host_dirs_expand_home():
     got = r.render(seed("llama-seppia"), "q4-llama-seppia")
     assert r.host_dirs(got, "/home/u") == ["/home/u/.cache/llama-engine/llama-seppia"]
     assert r.host_dirs(r.render(cfg_of(CUDA_TOML), "g"), "/home/u") == []
+
+
+# ---------- verifier fixes ----------
+
+def test_missing_alias_is_an_error():
+    cfg = cfg_of('[model]\nengine="llama-cuda"\nfile="f.gguf"\n')
+    with pytest.raises(KeyError):
+        r.render(cfg, "folder-name")
+
+
+def test_unterminated_block_ends_at_next_section():
+    broken = UNIT.replace("Exec=llama-server -m /models/old/old.gguf\n",
+                          "Exec=x\n# >>> llama-switch engine extras\nUlimit=memlock=-1:-1\n\n")
+    cuda = r.render(cfg_of(CUDA_TOML), "gemma-4-12b-it-heretic")
+    out = r.update_unit(broken, cuda, "gemma-4-12b-it-heretic")
+    assert "Ulimit=" not in out and "llama-switch engine extras" not in out
+    assert out.endswith("[Service]\n# engine swaps are driven by llama-switch / ai-wrapper\n# no auto restart\nRestart=no\n")
+
+
+def test_unit_without_container_section_is_an_error():
+    cuda = r.render(cfg_of(CUDA_TOML), "g")
+    with pytest.raises(ValueError, match=r"\[Container\]"):
+        r.update_unit("[Unit]\nDescription=x\n\n[Service]\nRestart=no\n", cuda, "g")
+
+
+def test_main_writes_only_the_out_file(tmp_path, capsys):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(CUDA_TOML)
+    unit = tmp_path / "u.container"
+    unit.write_text(UNIT)
+    out = tmp_path / "u.new"
+    assert r.main(["x", str(cfg), str(unit), "gemma-4-12b-it-heretic", str(tmp_path / "nokey"), str(out)]) == 0
+    assert capsys.readouterr().out == "ENGINE=llama-cuda\n"
+    assert unit.read_text() == UNIT
+    assert out.read_text() == r.update_unit(UNIT, r.render(cfg_of(CUDA_TOML), "g"), "gemma-4-12b-it-heretic")
+
+
+def test_main_refuses_unit_without_container(tmp_path, capsys):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(CUDA_TOML)
+    unit = tmp_path / "u.container"
+    unit.write_text("[Unit]\nDescription=x\n")
+    out = tmp_path / "u.new"
+    assert r.main(["x", str(cfg), str(unit), "g", "", str(out)]) == 1
+    assert capsys.readouterr().err == "ERROR: unit sin sección [Container]: " + str(unit) + "\n"
+    assert not out.exists() and unit.read_text() == "[Unit]\nDescription=x\n"
