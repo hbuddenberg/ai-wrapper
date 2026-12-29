@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Install (or --remove) the spike aliases under ~/models: one folder per engine with
+#   --remove [alias]  borra solo ese alias de spike (sin argumento: todos los marcados)
 # relative symlinks to the GSQ shard 1 (and, for engines that want both shards side by
 # side, the UD-IQ4_XS n-gram table renamed as shard 2) plus its own config.toml.
 # Existing model folders are never touched: install and --remove only act on folders carrying
@@ -22,6 +23,8 @@ for cfg in "$here"/aliases/*/config.toml; do
   alias=$(basename "$(dirname "$cfg")")
   dst="$MODELS/$alias"
   if [ "${1:-}" = --remove ]; then
+    # --remove [alias]: scoped removal; without the second arg, remove every marked folder
+    if [ -n "${2:-}" ] && [ "$alias" != "$2" ]; then continue; fi
     [ -e "$dst" ] || continue
     [ -f "$dst/.engine-spike" ] || { echo "skip $dst (not a spike folder)"; continue; }
     rm -rf -- "$dst"; echo "removed $dst"; continue
