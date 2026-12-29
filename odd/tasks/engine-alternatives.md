@@ -65,3 +65,4 @@ with qwen4-35b-a3b-gsq-iq3xxs, bench against Betelgeuse; integrate into ai-wrapp
   | **betelgeuse dflash2 (baseline)** | 21.93 [20.7,21.9,22.8] | 471.4 | 0.62 | 9629 | 8327 | 34 |
 
   Winner: Strata 0.2.45 Compact pack — 2.8x Betelgeuse decode, 4.2x prefill, at 89.3% next-token quality (pack trade-off). rstrata mtp0 second (best RAM footprint 1.4 GB). Seppia not viable (L24), Basalt dropped by user (L29). All bench raw lines in engine-spike/results.jsonl.
+- L31: User: "si funcionsn seria bueno dejar los engine oero sekeccionar el gabador segun se indique" — keep the working engines available (not just the winner), and the user picks the winner/engine per use ("según se indique"). Scope: deploy llama-strata + llama-rstrata + llama-ingx images (ghcr + CI), ai-wrapper dialect for all three, and a default-engine mechanism the user can change (per-model [model] engine already exists; ai-wrapper registry keeps it).
