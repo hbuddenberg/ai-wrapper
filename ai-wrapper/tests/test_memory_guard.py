@@ -384,7 +384,7 @@ async def test_vram_is_measured_after_a_warmup_request():
     after /health overestimates free VRAM, so a 1-token warm-up runs first."""
     order = []
 
-    async def warmup():
+    async def warmup(engine=None):
         order.append("warmup")
 
     async def free(image):

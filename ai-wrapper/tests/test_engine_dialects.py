@@ -130,3 +130,65 @@ def test_rstrata_command_carries_api_key(monkeypatch):
     entry = _entry("llama-rstrata", "qwen4")
     cmd = main.build_engine_command(entry)
     assert "--api-key" in cmd and "sk-test" in cmd
+
+
+# --- auth reaches the engine on every wrapper->engine call ----------------------
+
+class _FakeResp:
+    status_code = 200
+    headers = {"content-type": "application/json"}
+    content = b'{"ok": true}'
+
+    def json(self):
+        return {"ok": True}
+
+
+def _fake_client(calls):
+    class _Client:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, json=None, headers=None, **kw):
+            calls.append(headers or {})
+            return _FakeResp()
+    return _Client
+
+
+def test_post_upstream_sends_engine_auth(monkeypatch):
+    import asyncio
+    calls = []
+    monkeypatch.setattr(main, "API_KEY", "sk-test")
+    monkeypatch.setattr(main.httpx, "AsyncClient", _fake_client(calls))
+    monkeypatch.setitem(main._registry, "qwen4-strata",
+                        _entry("llama-strata", "qwen4-strata", "p.strata"))
+    asyncio.run(main._post_upstream("http://llama-engine:8080/v1/chat/completions",
+                                     {"messages": []}, "qwen4-strata"))
+    assert calls and calls[0].get("Authorization") == "Bearer sk-test"
+
+
+def test_post_upstream_no_auth_for_llama_server(monkeypatch):
+    import asyncio
+    calls = []
+    monkeypatch.setattr(main, "API_KEY", "sk-test")
+    monkeypatch.setattr(main.httpx, "AsyncClient", _fake_client(calls))
+    monkeypatch.setitem(main._registry, "qwen4-bel",
+                        _entry("llama-betelgeuse", "qwen4-bel"))
+    asyncio.run(main._post_upstream("http://llama-engine:8080/v1/chat/completions",
+                                     {"messages": []}, "qwen4-bel"))
+    assert calls and "Authorization" not in calls[0]
+
+
+def test_warmup_sends_engine_auth(monkeypatch):
+    import asyncio
+    calls = []
+    monkeypatch.setattr(main, "API_KEY", "sk-test")
+    monkeypatch.setattr(main.httpx, "AsyncClient", _fake_client(calls))
+    monkeypatch.setattr(main, "active_alias", None)  # warm-up runs before it is set
+    asyncio.run(main._warmup_engine("llama-strata"))
+    assert calls and calls[0].get("Authorization") == "Bearer sk-test"

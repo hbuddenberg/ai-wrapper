@@ -1130,14 +1130,17 @@ def _host_mem_total_mib(meminfo: str | Path = "/proc/meminfo") -> int | None:
     return None
 
 
-async def _warmup_engine() -> None:
+async def _warmup_engine(engine: str | None = None) -> None:
     """One 1-token request so CUDA graphs / the MTP draft context exist before the
-    VRAM reserve is measured (they are allocated on the first decode)."""
+    VRAM reserve is measured (they are allocated on the first decode).
+
+    `engine` is passed explicitly: the warm-up runs inside start_engine, before
+    active_alias is set, so the active-engine lookup would find nothing."""
     async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
         await client.post(
             f"http://{ENGINE_CONTAINER}:{ENGINE_PORT}/v1/chat/completions",
             json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1},
-            headers=_engine_auth_headers(_active_engine_name()))
+            headers=_engine_auth_headers(engine or _active_engine_name()))
 
 
 async def _free_vram_mib(image: str) -> int | None:
@@ -1277,7 +1280,7 @@ async def start_engine(entry: dict) -> None:
 
     if ENGINE_VRAM_RESERVE_MB > 0:
         try:
-            await _warmup_engine()
+            await _warmup_engine(entry["engine"])
         except Exception as exc:  # noqa: BLE001 - a failed warm-up only risks a wrong measure
             log.warning("Warm-up request failed (%s); measuring VRAM as loaded", exc)
         free = await _free_vram_mib(image)
@@ -1431,9 +1434,12 @@ def _engine_timeout() -> httpx.Timeout:
 
 
 async def _post_upstream(url: str, body: dict, alias: str) -> Response:
+    engine = (_registry.get(alias) or {}).get("engine")
     try:
         async with httpx.AsyncClient(timeout=_engine_timeout()) as client:
-            r = await client.post(url, json=body)
+            # headers only when the engine needs auth: llama-server engines keep the exact previous call
+            auth = _engine_auth_headers(engine)
+            r = await (client.post(url, json=body, headers=auth) if auth else client.post(url, json=body))
     except httpx.HTTPError as exc:
         reason = await _engine_died(alias)
         if reason:
@@ -2900,8 +2906,9 @@ async def _upstream_chunks(url: str, body: dict):
     prefill), so the keep-alive timer must already run while the headers are awaited.
     A non-200 answer becomes one SSE error event."""
     async with httpx.AsyncClient(timeout=_engine_timeout()) as client:
-        async with client.stream("POST", url, json=body,
-                                 headers=_engine_auth_headers(_active_engine_name())) as r:
+        auth = _engine_auth_headers(_active_engine_name())
+        async with (client.stream("POST", url, json=body, headers=auth) if auth
+                    else client.stream("POST", url, json=body)) as r:
             if r.status_code != 200:
                 raw = (await r.aread())[:4096].decode(errors="replace")
                 try:
