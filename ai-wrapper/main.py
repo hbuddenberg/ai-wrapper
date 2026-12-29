@@ -103,7 +103,9 @@ ENGINE_PULL = os.getenv("ENGINE_PULL", "1").strip().lower() not in ("0", "false"
 def _parse_engine_ports(env: str) -> dict:
     # Per-engine published host port. Engines are mutually exclusive on the GPU,
     # so only the active engine's port is live at a time. Override via ENGINE_PORTS.
-    out = {"llama-cuda": 5121, "llama-atomic": 5122, "llama-tom": 5123, "llama-betelgeuse": 5124}
+    out = {"llama-cuda": 5121, "llama-atomic": 5122, "llama-tom": 5123,
+           "llama-betelgeuse": 5124, "llama-ingx": 5125,
+           "llama-rstrata": 5126, "llama-strata": 5127}
     for item in (env or "").split(","):
         if ":" in item:
             k, v = item.split(":", 1)
@@ -624,12 +626,37 @@ _WRAPPER_ONLY_ARGS = {
 }  # accepted in config.toml, never a llama-server flag
 
 
+# Engines whose launch/CLI dialect differs from llama-server. The mappings mirror
+# llama_switch_render.py (the host-side launcher) so both paths stay consistent.
+ENGINE_STRATA = "llama-strata"
+ENGINE_RSTRATA = "llama-rstrata"
+AUTH_ENGINES = {ENGINE_STRATA, ENGINE_RSTRATA}  # engines that reject unauthenticated calls
+ENGINE_CACHE_HOST_DIR = os.getenv("ENGINE_CACHE_HOST_DIR", "")  # host path; required for strata/rstrata volumes
+
+
 def build_engine_command(entry: dict) -> list[str]:
-    """Translate a config.toml [args] table into llama-server flags."""
+    """Translate a config.toml [args] table into the engine's launch command."""
     folder = f"/models/{entry['folder']}"
     # Guard by construction: every branch below reads the filtered dict, so a
     # future `if "default_max_tokens" in args:` branch is dead by construction.
     args = {k: v for k, v in entry["args"].items() if k not in _WRAPPER_ONLY_ARGS}
+    if entry["engine"] == ENGINE_STRATA:
+        # The upstream entrypoint reads env vars (see _engine_env_args); the
+        # container command is just its default subcommand.
+        return ["run"]
+    if entry["engine"] == ENGINE_RSTRATA:
+        cmd = ["rustingstrata", "serve", "--gpu", "--backend", "cuda",
+               "--model", f"{folder}/{entry['file']}",
+               "--addr", f"0.0.0.0:{ENGINE_PORT}", "--alias", entry["alias"]]
+        if "ctx_size" in args:
+            cmd += ["--ctx", str(args["ctx_size"])]
+        if "mmproj" in args:
+            log.warning("Engine %s has no mmproj support; dropping mmproj for %s",
+                        entry["engine"], entry["alias"])
+        if API_KEY:
+            cmd += ["--api-key", API_KEY]
+        cmd += [str(x) for x in args.get("extra", [])]
+        return cmd
     cmd = ["llama-server", "-m", f"{folder}/{entry['file']}",
            "--host", "0.0.0.0", "--port", str(ENGINE_PORT)]
     if "ctx_size" in args:
@@ -651,6 +678,57 @@ def build_engine_command(entry: dict) -> list[str]:
         cmd += ["--mmproj", mm_path]
     cmd += [str(x) for x in args.get("extra", [])]
     return cmd
+
+
+def _engine_volume_args(engine: str) -> list[str]:
+    """Writable cache/data volumes the non-llama-server engines need (host paths).
+
+    ENGINE_CACHE_HOST_DIR must point at a host directory (the wrapper talks to the
+    host podman socket): unset means no volume, which leaves strata without /data
+    (its prepared files are lost) and rstrata without /cache (kernels recompiled).
+    """
+    target = {ENGINE_RSTRATA: "/cache", ENGINE_STRATA: "/data"}.get(engine)
+    if not target:
+        return []
+    if not ENGINE_CACHE_HOST_DIR:
+        log.warning("ENGINE_CACHE_HOST_DIR unset: no %s volume for %s", target, engine)
+        return []
+    return ["-v", f"{ENGINE_CACHE_HOST_DIR}/{engine}:{target}:z"]
+
+
+def _engine_env_args(entry: dict) -> dict:
+    """Environment for the strata entrypoint: derived values first, [model] env wins
+    (same precedence as llama_switch_render.render)."""
+    if entry["engine"] != ENGINE_STRATA:
+        return {}
+    args = entry["args"]
+    env = {
+        "MODEL_PATH": f"/models/{entry['folder']}/{entry['file']}",
+        "CONTEXT": str(args.get("ctx_size", 65536)),
+        "PORT": str(ENGINE_PORT),
+    }
+    extra = args.get("extra") or []
+    if extra:
+        env["STRATA_SET"] = " ".join(str(x) for x in extra)
+    if API_KEY:
+        env["API_KEY"] = API_KEY
+    else:
+        log.warning("WRAPPER_API_KEY is empty: strata refuses non-loopback serving "
+                    "without a key; engine %s will not be reachable", entry["alias"])
+    env.update({str(k): str(v) for k, v in (entry.get("env") or {}).items()})
+    return env
+
+
+def _engine_auth_headers(engine: str | None) -> dict:
+    """Bearer auth for engines launched with the wrapper key; llama-server family is open."""
+    if engine in AUTH_ENGINES and API_KEY:
+        return {"Authorization": f"Bearer {API_KEY}"}
+    return {}
+
+
+def _active_engine_name() -> str | None:
+    entry = (_registry or {}).get(active_alias or "")
+    return entry["engine"] if entry else None
 
 
 class PodmanTimeout(RuntimeError):
@@ -1058,7 +1136,8 @@ async def _warmup_engine() -> None:
     async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
         await client.post(
             f"http://{ENGINE_CONTAINER}:{ENGINE_PORT}/v1/chat/completions",
-            json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1})
+            json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1},
+            headers=_engine_auth_headers(_active_engine_name()))
 
 
 async def _free_vram_mib(image: str) -> int | None:
@@ -1146,8 +1225,11 @@ async def start_engine(entry: dict) -> None:
         # nodes (xserver_misc_device_t). label=disable lets the engine reach the GPU.
         "--security-opt", "label=disable",
     ]
-    if port:  # publish the engine on its dedicated host port (5121-5123)
+    if port:  # publish the engine on its dedicated host port (5121-5127)
         run_args += ["-p", f"{port}:{ENGINE_PORT}"]
+    run_args += _engine_volume_args(entry["engine"])
+    for k, v in _engine_env_args(entry).items():
+        run_args += ["-e", f"{k}={v}"]
     if ENGINE_RAM_RESERVE_MB > 0:
         total = _host_mem_total_mib()
         if total and total > ENGINE_RAM_RESERVE_MB:
@@ -2818,7 +2900,8 @@ async def _upstream_chunks(url: str, body: dict):
     prefill), so the keep-alive timer must already run while the headers are awaited.
     A non-200 answer becomes one SSE error event."""
     async with httpx.AsyncClient(timeout=_engine_timeout()) as client:
-        async with client.stream("POST", url, json=body) as r:
+        async with client.stream("POST", url, json=body,
+                                 headers=_engine_auth_headers(_active_engine_name())) as r:
             if r.status_code != 200:
                 raw = (await r.aread())[:4096].decode(errors="replace")
                 try:

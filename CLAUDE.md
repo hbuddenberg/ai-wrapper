@@ -20,6 +20,9 @@ Action (no nested `.git`, no per-subdir remote):
 - `llama-tom/` — CUDA build pipeline for the TurboQuant 3-bit KV-cache llama.cpp fork.
 - `llama-cuda/` — CUDA build pipeline for upstream `ggerganov/llama.cpp` (general-purpose engine).
 - `llama-bonsai/` — CUDA build pipeline for the PrismML llama.cpp fork (ternary g128 / Bonsai GGUF packings; builds branch `prism`).
+- `llama-ingx/` — CUDA build of sudoingX's `qwen4-rtx3060` llama.cpp fork (kernels for experts-in-RAM + MoE cache on 12 GB cards).
+- `llama-rstrata/` — RustingStrata engine image (pure-Rust GGUF engine, CUDA via NVRTC, mmap experts).
+- `llama-strata/` — Niko1221/Strata engine image (MoE packs; `.strata` packs + tokenizer folder; env-driven entrypoint).
 
 Everything lives in this single repo — no nested `.git`, no per-subdir
 remote. The `*/.github/workflows/deploy.yml` files inside each subdir are
@@ -64,9 +67,10 @@ cp env.example .env && podman-compose up -d
 ./scripts/fetch-models.sh && ./scripts/tailscale-expose.sh
 ```
 
-CI: five path-filtered workflows in `.github/workflows/` (one per buildable
+CI: path-filtered workflows in `.github/workflows/` (one per buildable
 component — `deploy-ai-wrapper.yml`, `deploy-llama-atomic.yml`,
-`deploy-llama-tom.yml`, `deploy-llama-cuda.yml`) each push
+`deploy-llama-tom.yml`, `deploy-llama-cuda.yml`, `deploy-llama-betelgeuse.yml`,
+`deploy-llama-ingx.yml`, `deploy-llama-rstrata.yml`, `deploy-llama-strata.yml`) each push
 `ghcr.io/<owner>/<component>:latest` on push to main when the matching path
 changes. (`nuc-infra/` is orchestration-only and has no image.) The
 `*/.github/workflows/deploy.yml` files inside each subdir are vestigial.

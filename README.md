@@ -23,7 +23,10 @@ llama-engine.service (quadlet, ONE model in VRAM at a time)
   ├─▶ llama-cuda    ← ggml-org/llama.cpp master (stock upstream)
   ├─▶ llama-tom     ← TheTom/llama-cpp-turboquant (TurboQuant fork)
   ├─▶ llama-atomic  ← AtomicBot-ai/atomic-llama-cpp-turboquant (MTP fork)
-  └─▶ llama-bonsai  ← PrismML-Eng/llama.cpp branch prism (ternary PQ2_0)
+  ├─▶ llama-bonsai  ← PrismML-Eng/llama.cpp branch prism (ternary PQ2_0)
+  ├─▶ llama-ingx    ← sudoingX/llama.cpp qwen4-rtx3060 (kernels for 12 GB MoE)
+  ├─▶ llama-rstrata ← RustingStrata (Rust GGUF engine, mmap experts, NVRTC)
+  └─▶ llama-strata  ← Niko1221/Strata (.strata MoE packs, env-driven entrypoint)
         │
         └── models from host NVMe (~/models/<alias>/config.toml)
 
