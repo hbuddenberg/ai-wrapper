@@ -1148,3 +1148,48 @@ def test_f5_spanish_uses_f5tts_base_arch_and_checkpoint():
     assert es["repo"] == "jpgallegoar/F5-Spanish"
     assert es["arch"] == "F5TTS_Base"
     assert es["ckpt"] == "model_1200000.safetensors"
+
+
+def test_qwen_cpu_sidecar_receives_codec_path(monkeypatch, tmp_path):
+    qwen_dir = tmp_path / "models" / "qwen-tts"
+    qwen_dir.mkdir(parents=True)
+    (qwen_dir / "qwen-talker-1.7b-base-Q4_K_M.gguf").write_bytes(b"gguf")
+    (qwen_dir / "qwen-tokenizer-12hz-Q8_0.gguf").write_bytes(b"codec")
+    run_envs = []
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        if args and args[0] == "run":
+            run_envs.append([a for a in args if a.startswith(("MODEL_PATH=", "CODEC_PATH="))])
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        if url.endswith("/v1/audio/speech"):
+            return httpx.Response(
+                200,
+                content=_make_wav_bytes(0.2),
+                headers={"content-type": "audio/wav", "X-Audio-Duration-S": "0.200"},
+                request=httpx.Request("POST", url),
+            )
+        return httpx.Response(200, json={"text": "hola"}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "qwen-v1", "wav_b64": wav_b64, "ref_text": "hola"},
+    ).status_code == 201
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r = client.post(
+            "/v1/audio/speech",
+            json={"model": "qwen-tts", "voice": "qwen-v1", "input": "hola", "mode": "base", "variant": "1.7b-base-q4"},
+        )
+
+    assert r.status_code == 200
+    assert run_envs, "qwen sidecar was not started"
+    assert "CODEC_PATH=/models/qwen-tts/qwen-tokenizer-12hz-Q8_0.gguf" in run_envs[0]

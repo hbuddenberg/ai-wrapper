@@ -703,7 +703,8 @@ def _memory_limit_args() -> list[str]:
 
 async def _wait_container_health(container: str, label: str) -> None:
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + AUDIO_LOAD_TIMEOUT_S
+    started = loop.time()
+    deadline = started + AUDIO_LOAD_TIMEOUT_S
     async with httpx.AsyncClient() as client:
         while True:
             try:
@@ -712,6 +713,23 @@ async def _wait_container_health(container: str, label: str) -> None:
                     return
             except httpx.HTTPError:
                 pass
+            if loop.time() - started >= 2.0:
+                rc, out, _err = await _host._podman_exec(
+                    "inspect", "--format", "{{.State.Running}}", container,
+                    timeout=_host.PODMAN_TIMEOUT_S,
+                )
+                if rc != 0 or out.strip().lower() != "true":
+                    _lrc, lout, lerr = await _host._podman_exec(
+                        "logs", "--tail", "5", container, timeout=_host.PODMAN_TIMEOUT_S,
+                    )
+                    tail = ((lout or "") + (lerr or "")).strip().splitlines()
+                    detail = tail[-1] if tail else "container exited"
+                    await _host._podman_exec(
+                        "rm", "--ignore", "-f", container, timeout=_host.PODMAN_TIMEOUT_S
+                    )
+                    raise HTTPException(
+                        503, f"{label} exited before becoming ready: {detail[:300]}"
+                    )
             if loop.time() > deadline:
                 break
             await asyncio.sleep(0.2)
@@ -1261,7 +1279,10 @@ def build_router(host: Any) -> APIRouter:
         container_env: dict[str, str] | None = None
         if target_model == "qwen-tts":
             qwen_variant, qwen_entry = _resolve_qwen_variant(variant, mode)
-            container_env = {"MODEL_PATH": f"/models/qwen-tts/{qwen_entry['filename']}"}
+            container_env = {
+            "MODEL_PATH": f"/models/qwen-tts/{qwen_entry['filename']}",
+            "CODEC_PATH": f"/models/qwen-tts/{QWEN_TTS_TOKENIZER}",
+        }
 
         ref_wav_b64 = ""
         if target_model == "qwen-tts" and qwen_entry is not None and qwen_entry["mode"] in ("customvoice", "voicedesign"):
