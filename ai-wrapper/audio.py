@@ -786,6 +786,29 @@ async def _start_audio_container(
     await _wait_container_health(container, label)
 
 
+_qwen_registered_voices: set[tuple[str, str]] = set()
+
+
+async def _register_qwen_voice(variant: str, name: str, wav_b64: str, ref_text: str) -> None:
+    """Register a cloned voice on the running qwen-tts sidecar (idempotent per sidecar run)."""
+    key = (variant, name)
+    if key in _qwen_registered_voices:
+        return
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)
+        ) as client:
+            r = await client.post(
+                f"http://{AUDIO_CPU_CONTAINER}:{AUDIO_PORT}/v1/audio/voices",
+                json={"name": name, "wav_b64": wav_b64, "ref_text": ref_text},
+            )
+        if r.status_code >= 400:
+            raise HTTPException(502, f"qwen-tts voice registration failed: {r.text[:300]}")
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f"CPU audio sidecar unreachable: {exc}") from exc
+    _qwen_registered_voices.add(key)
+
+
 async def _ensure_cpu_tts_sidecar(
     image: str,
     *,
@@ -805,6 +828,7 @@ async def _ensure_cpu_tts_sidecar(
             await _stop_container(AUDIO_CPU_CONTAINER)
             _cpu_tts_started = False
             _cpu_tts_variant = None
+        _qwen_registered_voices.clear()
         await _start_audio_container(
             AUDIO_CPU_CONTAINER,
             image,
@@ -829,6 +853,7 @@ async def _stop_cpu_tts_if_variant(variant: str) -> None:
         _cpu_tts_started = False
         _cpu_tts_variant = None
         _cpu_tts_last_used = None
+        _qwen_registered_voices.clear()
 
 
 async def _ensure_analyzer_sidecar() -> None:
@@ -1309,16 +1334,31 @@ def build_router(host: Any) -> APIRouter:
             }
 
         ref_wav_b64 = ""
-        if target_model == "qwen-tts" and qwen_entry is not None and qwen_entry["mode"] in ("customvoice", "voicedesign"):
+        ref_text = ""
+        qwen_needs_voice_registration = False
+        if target_model == "qwen-tts":
+            payload["response_format"] = "wav"
             payload["language"] = _qwen_language_name(language)
-            if qwen_entry["mode"] == "customvoice":
-                payload["voice"] = (voice_id or "").strip() or "vivian"
+            payload.pop("nfe_step", None)
+            payload.pop("cross_fade_duration", None)
+            if qwen_entry is not None and qwen_entry["mode"] in ("customvoice", "voicedesign"):
+                if qwen_entry["mode"] == "customvoice":
+                    payload["voice"] = (voice_id or "").strip() or "vivian"
+                else:
+                    if not instruct or not instruct.strip():
+                        raise HTTPException(400, "instruct is required for qwen-tts voicedesign mode")
                 if instruct and instruct.strip():
-                    payload["instruct"] = instruct.strip()
+                    payload["instructions"] = instruct.strip()
             else:
-                if not instruct or not instruct.strip():
-                    raise HTTPException(400, "instruct is required for qwen-tts voicedesign mode")
-                payload["instruct"] = instruct.strip()
+                if not (voice_id or "").strip():
+                    raise HTTPException(400, "voice is required for qwen-tts base mode")
+                meta, ref_wav_bytes = _load_voice(voice_id.strip())
+                ref_wav_b64 = base64.b64encode(ref_wav_bytes).decode("ascii")
+                ref_text = str(meta.get("ref_text") or "")
+                payload["voice"] = voice_id.strip()
+                if instruct and instruct.strip():
+                    payload["instructions"] = instruct.strip()
+                qwen_needs_voice_registration = True
         else:
             if not (voice_id or "").strip():
                 raise HTTPException(400, "voice is required for this model/mode")
@@ -1326,10 +1366,6 @@ def build_router(host: Any) -> APIRouter:
             ref_wav_b64 = base64.b64encode(ref_wav_bytes).decode("ascii")
             payload["ref_wav_b64"] = ref_wav_b64
             payload["ref_text"] = str(meta.get("ref_text") or "")
-            if target_model == "qwen-tts":
-                payload["language"] = _qwen_language_name(language)
-                if instruct and instruct.strip():
-                    payload["instruct"] = instruct.strip()
 
         t0 = time.perf_counter()
         if target_device == "gpu":
@@ -1362,6 +1398,13 @@ def build_router(host: Any) -> APIRouter:
         else:
             await _ensure_cpu_tts_sidecar(image, variant=qwen_variant, env=container_env)
             try:
+                if qwen_needs_voice_registration:
+                    await _register_qwen_voice(
+                        qwen_variant or "qwen-tts",
+                        voice_id.strip(),
+                        ref_wav_b64,
+                        ref_text,
+                    )
                 async with httpx.AsyncClient(
                     timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)
                 ) as client:

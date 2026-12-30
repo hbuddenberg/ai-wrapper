@@ -184,6 +184,12 @@ def test_speech_routing_cpu_vs_gpu_and_headers(monkeypatch, tmp_path):
                 json={"speaker_similarity": 0.91, "wer": 0.0},
                 request=httpx.Request("POST", url),
             )
+        if url.endswith("/v1/audio/voices"):
+            return httpx.Response(
+                200,
+                json={"name": kwargs["json"]["name"], "status": "registered"},
+                request=httpx.Request("POST", url),
+            )
         raise AssertionError(f"Unexpected URL: {url}")
 
     monkeypatch.setattr(main, "_podman_exec", fake_podman)
@@ -672,6 +678,12 @@ def test_voice_demo_generate_persist_and_get(monkeypatch, tmp_path):
         return 0, "", ""
 
     async def fake_post(url, kwargs):
+        if url.endswith("/v1/audio/voices"):
+            return httpx.Response(
+                200,
+                json={"name": kwargs["json"]["name"], "status": "registered"},
+                request=httpx.Request("POST", url),
+            )
         assert url.endswith("/v1/audio/speech")
         captured_inputs.append(kwargs["json"]["input"])
         return httpx.Response(
@@ -845,7 +857,7 @@ def test_speech_forwards_instruct_to_qwen_tts(monkeypatch, tmp_path):
 
     assert resp.status_code == 200
     assert len(captured_payloads) == 1
-    assert captured_payloads[0]["instruct"] == "Speak with warm enthusiasm"
+    assert captured_payloads[0]["instructions"] == "Speak with warm enthusiasm"
 
 
 def test_adapt_text_neutral_and_chilean(monkeypatch):
@@ -1075,7 +1087,7 @@ def test_qwen_tts_customvoice_and_voicedesign_without_recorded_voice(monkeypatch
             },
         )
         assert r_vd.status_code == 200
-        assert captured_payloads[-1]["instruct"] == "Warm deep baritone narrator"
+        assert captured_payloads[-1]["instructions"] == "Warm deep baritone narrator"
         assert "ref_wav_b64" not in captured_payloads[-1]
         assert "ref_text" not in captured_payloads[-1]
 
