@@ -110,6 +110,30 @@ F5_LANGUAGE_MAP: dict[str, str] = {
 
 QWEN_TTS_REPO = "Serveurperso/Qwen3-TTS-GGUF"
 QWEN_TTS_TOKENIZER = "qwen-tokenizer-12hz-Q8_0.gguf"
+
+QWEN_LANGUAGE_NAMES: dict[str, str] = {
+    "auto": "auto",
+    "es": "spanish",
+    "en": "english",
+    "de": "german",
+    "fr": "french",
+    "it": "italian",
+    "pt": "portuguese",
+    "ja": "japanese",
+    "ko": "korean",
+    "ru": "russian",
+    "zh": "chinese",
+}
+
+
+def _qwen_language_name(lang: str | None) -> str:
+    """Map an ISO language code (or full name) to the codec table name qwen-tts expects."""
+    raw = (lang or "auto").strip().lower()
+    if raw in QWEN_LANGUAGE_NAMES:
+        return QWEN_LANGUAGE_NAMES[raw]
+    if raw in QWEN_LANGUAGE_NAMES.values():
+        return raw
+    return "auto"
 QWEN_MODEL_CATALOG: dict[str, dict[str, str]] = {
     "1.7b-base-q4": {
         "id": "1.7b-base-q4",
@@ -1286,7 +1310,7 @@ def build_router(host: Any) -> APIRouter:
 
         ref_wav_b64 = ""
         if target_model == "qwen-tts" and qwen_entry is not None and qwen_entry["mode"] in ("customvoice", "voicedesign"):
-            payload["language"] = language
+            payload["language"] = _qwen_language_name(language)
             if qwen_entry["mode"] == "customvoice":
                 payload["voice"] = (voice_id or "").strip() or "vivian"
                 if instruct and instruct.strip():

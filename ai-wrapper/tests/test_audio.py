@@ -1193,3 +1193,12 @@ def test_qwen_cpu_sidecar_receives_codec_path(monkeypatch, tmp_path):
     assert r.status_code == 200
     assert run_envs, "qwen sidecar was not started"
     assert "CODEC_PATH=/models/qwen-tts/qwen-tokenizer-12hz-Q8_0.gguf" in run_envs[0]
+
+
+def test_qwen_language_codes_map_to_codec_names():
+    assert audio._qwen_language_name("es") == "spanish"
+    assert audio._qwen_language_name("EN") == "english"
+    assert audio._qwen_language_name("ja") == "japanese"
+    assert audio._qwen_language_name("spanish") == "spanish"
+    assert audio._qwen_language_name("auto") == "auto"
+    assert audio._qwen_language_name(None) == "auto"
