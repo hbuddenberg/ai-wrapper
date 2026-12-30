@@ -991,3 +991,101 @@ def test_adapt_text_english_us_and_validation(monkeypatch):
         ).status_code
         == 400
     )
+
+
+def test_qwen_tts_customvoice_and_voicedesign_without_recorded_voice(monkeypatch, tmp_path):
+    qwen_dir = tmp_path / "models" / "qwen-tts"
+    qwen_dir.mkdir(parents=True)
+    (qwen_dir / "qwen-talker-1.7b-customvoice-Q4_K_M.gguf").write_bytes(b"gguf-cv")
+    (qwen_dir / "qwen-talker-1.7b-voicedesign-Q4_K_M.gguf").write_bytes(b"gguf-vd")
+    (qwen_dir / "qwen-talker-0.6b-base-Q4_K_M.gguf").write_bytes(b"gguf-base")
+
+    gen_wav = _make_wav_bytes(0.2, sr=24000, channels=1)
+    captured_payloads = []
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        assert url.endswith("/v1/audio/speech")
+        captured_payloads.append(kwargs["json"])
+        return httpx.Response(
+            200,
+            content=gen_wav,
+            headers={"X-Audio-Duration-S": "0.200"},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        # 1. customvoice with preset speaker "vivian" and NO VOICES_DIR entry
+        r_cv = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "qwen-tts",
+                "mode": "customvoice",
+                "voice": "vivian",
+                "input": "hola mundo",
+            },
+        )
+        assert r_cv.status_code == 200
+        assert captured_payloads[-1]["voice"] == "vivian"
+        assert "ref_wav_b64" not in captured_payloads[-1]
+        assert "ref_text" not in captured_payloads[-1]
+
+        # 2. customvoice with omitted voice defaults to "vivian"
+        r_cv_default = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "qwen-tts",
+                "mode": "customvoice",
+                "input": "hola de nuevo",
+            },
+        )
+        assert r_cv_default.status_code == 200
+        assert captured_payloads[-1]["voice"] == "vivian"
+        assert "ref_wav_b64" not in captured_payloads[-1]
+
+        # 3. voicedesign without instruct -> 400
+        r_vd_missing = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "qwen-tts",
+                "mode": "voicedesign",
+                "input": "hola mundo",
+            },
+        )
+        assert r_vd_missing.status_code == 400
+        assert "instruct" in r_vd_missing.json()["detail"].lower()
+
+        # 4. voicedesign with instruct and NO VOICES_DIR entry -> 200
+        r_vd = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "qwen-tts",
+                "mode": "voicedesign",
+                "input": "hola mundo",
+                "instruct": "Warm deep baritone narrator",
+            },
+        )
+        assert r_vd.status_code == 200
+        assert captured_payloads[-1]["instruct"] == "Warm deep baritone narrator"
+        assert "ref_wav_b64" not in captured_payloads[-1]
+        assert "ref_text" not in captured_payloads[-1]
+
+        # 5. base mode without voice -> 400
+        r_base_missing_voice = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "qwen-tts",
+                "mode": "base",
+                "input": "hola mundo",
+            },
+        )
+        assert r_base_missing_voice.status_code == 400

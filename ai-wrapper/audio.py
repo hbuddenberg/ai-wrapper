@@ -946,7 +946,7 @@ class VoiceCreateRequest(BaseModel):
 
 class SpeechRequest(BaseModel):
     model: str = AUDIO_DEFAULT_MODEL
-    voice: str = Field(..., min_length=1)
+    voice: str = ""
     input: str = Field(..., min_length=1)
     device: str = AUDIO_DEVICE
     language: str = "es"
@@ -1228,28 +1228,43 @@ def build_router(host: Any) -> APIRouter:
             target_model = model
 
         target_device = _resolve_device(target_model, device)
-        meta, ref_wav_bytes = _load_voice(voice_id)
-        ref_wav_b64 = base64.b64encode(ref_wav_bytes).decode("ascii")
-        ref_text = str(meta.get("ref_text") or "")
-
         image = _image_for_model(target_model)
         payload: dict[str, Any] = {
             "model": target_model,
             "input": text,
-            "ref_wav_b64": ref_wav_b64,
-            "ref_text": ref_text,
             "nfe_step": nfe_step,
             "speed": speed,
             "cross_fade_duration": cross_fade_duration,
         }
         qwen_variant: str | None = None
+        qwen_entry: dict[str, str] | None = None
         container_env: dict[str, str] | None = None
         if target_model == "qwen-tts":
             qwen_variant, qwen_entry = _resolve_qwen_variant(variant, mode)
             container_env = {"MODEL_PATH": f"/models/qwen-tts/{qwen_entry['filename']}"}
+
+        ref_wav_b64 = ""
+        if target_model == "qwen-tts" and qwen_entry is not None and qwen_entry["mode"] in ("customvoice", "voicedesign"):
             payload["language"] = language
-            if instruct and instruct.strip():
+            if qwen_entry["mode"] == "customvoice":
+                payload["voice"] = (voice_id or "").strip() or "vivian"
+                if instruct and instruct.strip():
+                    payload["instruct"] = instruct.strip()
+            else:
+                if not instruct or not instruct.strip():
+                    raise HTTPException(400, "instruct is required for qwen-tts voicedesign mode")
                 payload["instruct"] = instruct.strip()
+        else:
+            if not (voice_id or "").strip():
+                raise HTTPException(400, "voice is required for this model/mode")
+            meta, ref_wav_bytes = _load_voice(voice_id.strip())
+            ref_wav_b64 = base64.b64encode(ref_wav_bytes).decode("ascii")
+            payload["ref_wav_b64"] = ref_wav_b64
+            payload["ref_text"] = str(meta.get("ref_text") or "")
+            if target_model == "qwen-tts":
+                payload["language"] = language
+                if instruct and instruct.strip():
+                    payload["instruct"] = instruct.strip()
 
         t0 = time.perf_counter()
         if target_device == "gpu":
@@ -1351,7 +1366,7 @@ def build_router(host: Any) -> APIRouter:
             "X-Audio-Device": synth["target_device"],
         }
 
-        if req.analyze:
+        if req.analyze and synth["ref_wav_b64"]:
             metrics = await _call_analyzer(
                 "/compare",
                 {
