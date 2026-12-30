@@ -1217,3 +1217,18 @@ def test_qwen_language_codes_map_to_codec_names():
     assert audio._qwen_language_name("spanish") == "spanish"
     assert audio._qwen_language_name("auto") == "auto"
     assert audio._qwen_language_name(None) == "auto"
+
+
+def test_qwen_tts_rejects_gpu_device(monkeypatch):
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "qwen-gpu-v", "wav_b64": wav_b64, "ref_text": "hola"},
+    ).status_code == 201
+    r = client.post(
+        "/v1/audio/speech",
+        json={"model": "qwen-tts", "voice": "qwen-gpu-v", "input": "hola", "device": "gpu"},
+    )
+    assert r.status_code == 400
+    assert "CPU only" in r.json()["detail"]

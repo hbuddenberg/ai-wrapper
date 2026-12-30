@@ -1009,6 +1009,8 @@ def _parse_multipart_voice(content_type: str, body: bytes) -> tuple[bytes, dict[
 def _resolve_device(model: str, device: str) -> str:
     if device == "auto":
         return "cpu" if model == "qwen-tts" else "gpu"
+    if device == "gpu" and model == "qwen-tts":
+        raise HTTPException(400, "qwen-tts runs on CPU only; use device 'cpu' or 'auto'")
     if device in ("cpu", "gpu"):
         return device
     raise HTTPException(400, f"Invalid device {device!r}; expected 'auto', 'cpu', or 'gpu'")
