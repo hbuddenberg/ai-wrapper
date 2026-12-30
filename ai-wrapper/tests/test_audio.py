@@ -1141,3 +1141,10 @@ def test_transcribe_youtube_url_returns_normalized_wav(monkeypatch):
     assert yt_payload["url"] == "https://youtube.com/shorts/T2f4R1mTezM?si=IK2-1D5RxfH6bVny"
     assert yt_payload["start_s"] == 0.0
     assert yt_payload["duration_s"] == 10.0
+
+
+def test_f5_spanish_uses_f5tts_base_arch_and_checkpoint():
+    es = audio.F5_MODEL_CATALOG["es"]
+    assert es["repo"] == "jpgallegoar/F5-Spanish"
+    assert es["arch"] == "F5TTS_Base"
+    assert es["ckpt"] == "model_1200000.safetensors"
