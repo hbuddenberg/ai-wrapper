@@ -13,7 +13,9 @@ add it as engine `llama-fermion` to llama-switch, ai-wrapper and gpu-viz so it c
 - [x] T1 (S2): llama-fermion/ Dockerfile — CUDA runtime base, pinned `fermion-research[cuda]` (bundled cuBLAS, no runtime download), non-root, model/cache dirs as volumes; local build; dump `fermion --help` / `fermion serve --help` into the Log — worker
 - [x] T2 (S2): weights into ~/models/neutrino-2 (neutrino-2-server.weights 4.80 GB sha256 6829da98…eac7be + tokenizer/config/manifest/chat template/licence files) — parent
 - [x] T3 (S2): manual spike — stop the engine, run llama-fermion with the GPU, bench with engine-spike/bench.py (defaults, then --ctx 65k --kv compact --parallel 1), tool-call loop smoke test, record VRAM/RAM/tok/s vs Strata Compact / Betelgeuse; restore production — parent
-- [ ] T4 (S2,S3): only if T3 performs — llama-fermion dialect in llama-switch + renderer, ai-wrapper (ENGINE_PORTS: next free host port 5129; 5128 is the wrapper itself), gpu-viz LAUNCHER_ENGINES, CI workflow, alias config; tests — worker
+- [ ] T4a (S2,S3): llama-fermion dialect in llama-switch + llama_switch_render.py (Exec `fermion serve neutrino-2 --host 0.0.0.0 --port 8080 --ctx <ctx_size> --served-model-name <alias> --api-key <key>` + extra; env FERMION_MODEL_DIR=/models/<alias>, HF_HUB_OFFLINE=1, FERMION_NO_UPDATE_CHECK=1; volume <cache>/llama-fermion:/data:z; UserNS=keep-id; mmproj warning), tests, README, example llama-fermion/neutrino-2.config.toml — worker
+- [ ] T4b (S2,S3): ai-wrapper llama-fermion dialect (same command/env/volume, --userns=keep-id, per-launch engine key like strata/rstrata, mmproj warning), ENGINE_PORTS llama-fermion:5129 (code + compose), CI deploy-llama-fermion.yml, CLAUDE.md — worker
+- [ ] T4c (S2): gpu-viz LAUNCHER_ENGINES += llama-fermion (+ ~/llama-cpp/llama-fermion dir via the merge) and the production alias ~/models/neutrino-2/config.toml — parent
 - [ ] T5 (S2): Batería in gpu-viz over the Neutrino-2 alias — user / parent
 
 ## Log
