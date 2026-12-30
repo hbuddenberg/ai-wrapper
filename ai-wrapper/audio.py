@@ -628,6 +628,25 @@ async def _check_audio_url(url: str) -> str:
     return url
 
 
+async def _acquire_url_audio(raw_url: str, *, start_s: float = 0.0, duration_s: float = 10.0) -> bytes:
+    """Return raw audio bytes for a direct URL or a YouTube clip (start_s/duration_s)."""
+    if not raw_url:
+        raise HTTPException(400, "Empty audio URL")
+    if _is_youtube_url(raw_url):
+        yt_res = await _call_analyzer(
+            "/extract-youtube",
+            {"url": raw_url, "start_s": start_s, "duration_s": duration_s},
+        )
+        try:
+            audio = base64.b64decode(str(yt_res.get("wav_b64") or ""), validate=True)
+        except Exception as exc:
+            raise HTTPException(502, f"Invalid wav_b64 from audio-analyzer: {exc}") from exc
+        if not audio:
+            raise HTTPException(502, "audio-analyzer returned empty wav_b64")
+        return audio
+    return await _fetch_audio_url(raw_url)
+
+
 async def _fetch_audio_url(url: str) -> bytes:
     """Download an http(s) audio file (<= AUDIO_URL_MAX_BYTES, max 3 redirects)."""
     cur = url
@@ -978,6 +997,9 @@ class AdaptTextRequest(BaseModel):
 class TranscribeRequest(BaseModel):
     wav_b64: str | None = None
     voice: str | None = None
+    url: str | None = None
+    start_s: float = Field(default=0.0, ge=0.0)
+    duration_s: float = Field(default=10.0, ge=1.0, le=30.0)
     language: str | None = None
     source_lang: str | None = None
 
@@ -1056,20 +1078,9 @@ def build_router(host: Any) -> APIRouter:
             start_s = _parse_clip_float(body.get("start_s"), 0.0, "start_s")
             duration_s = _parse_clip_float(body.get("duration_s"), 10.0, "duration_s")
             if body.get("url"):
-                raw_url = str(body["url"]).strip()
-                if _is_youtube_url(raw_url):
-                    yt_res = await _call_analyzer(
-                        "/extract-youtube",
-                        {"url": raw_url, "start_s": start_s, "duration_s": duration_s},
-                    )
-                    try:
-                        raw_audio = base64.b64decode(str(yt_res.get("wav_b64") or ""), validate=True)
-                    except Exception as exc:
-                        raise HTTPException(502, f"Invalid wav_b64 from audio-analyzer: {exc}") from exc
-                    if not raw_audio:
-                        raise HTTPException(502, "audio-analyzer returned empty wav_b64")
-                else:
-                    raw_audio = await _fetch_audio_url(raw_url)
+                raw_audio = await _acquire_url_audio(
+                    str(body["url"]).strip(), start_s=start_s, duration_s=duration_s
+                )
             elif body.get("wav_b64"):
                 try:
                     raw_audio = base64.b64decode(str(body["wav_b64"]), validate=True)
@@ -1170,10 +1181,19 @@ def build_router(host: Any) -> APIRouter:
         if not wav_b64 and req.voice:
             _meta, wav_bytes = _load_voice(req.voice)
             wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+        if not wav_b64 and req.url:
+            raw_audio = await _acquire_url_audio(
+                req.url.strip(), start_s=req.start_s, duration_s=req.duration_s
+            )
+            norm_wav, _dur = _normalize_wav_24k_mono(raw_audio)
+            wav_b64 = base64.b64encode(norm_wav).decode("ascii")
         if not wav_b64:
-            raise HTTPException(400, "Provide 'wav_b64' or 'voice'")
+            raise HTTPException(400, "Provide 'wav_b64', 'voice', or 'url'")
         tr_lang = _normalize_source_lang(req.source_lang, req.language)
-        return await _call_analyzer("/transcribe", {"wav_b64": wav_b64, "language": tr_lang})
+        result = await _call_analyzer("/transcribe", {"wav_b64": wav_b64, "language": tr_lang})
+        if isinstance(result, dict):
+            result = {**result, "wav_b64": wav_b64}
+        return result
 
     @router.post("/compare")
     async def compare(req: CompareRequest, request: Request):

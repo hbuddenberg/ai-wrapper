@@ -1089,3 +1089,55 @@ def test_qwen_tts_customvoice_and_voicedesign_without_recorded_voice(monkeypatch
             },
         )
         assert r_base_missing_voice.status_code == 400
+
+
+def test_transcribe_youtube_url_returns_normalized_wav(monkeypatch):
+    yt_wav = _make_wav_bytes(0.2, sr=24000, channels=1)
+    yt_b64 = base64.b64encode(yt_wav).decode("ascii")
+    calls = []
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        calls.append((url, kwargs["json"]))
+        if url.endswith("/extract-youtube"):
+            return httpx.Response(
+                200,
+                json={"wav_b64": yt_b64, "duration_s": 0.2},
+                request=httpx.Request("POST", url),
+            )
+        if url.endswith("/transcribe"):
+            return httpx.Response(
+                200,
+                json={"text": "hola desde shorts", "language": "es", "duration_s": 0.2},
+                request=httpx.Request("POST", url),
+            )
+        raise AssertionError(f"Unexpected POST url: {url}")
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        resp = client.post(
+            "/v1/audio/transcribe",
+            json={
+                "url": "https://youtube.com/shorts/T2f4R1mTezM?si=IK2-1D5RxfH6bVny",
+                "start_s": 0,
+                "duration_s": 10,
+            },
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["text"] == "hola desde shorts"
+    assert body["language"] == "es"
+    assert base64.b64decode(body["wav_b64"])
+    yt_url, yt_payload = calls[0]
+    assert yt_url.endswith("/extract-youtube")
+    assert yt_payload["url"] == "https://youtube.com/shorts/T2f4R1mTezM?si=IK2-1D5RxfH6bVny"
+    assert yt_payload["start_s"] == 0.0
+    assert yt_payload["duration_s"] == 10.0
