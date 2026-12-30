@@ -94,7 +94,9 @@ services:
       - PODMAN_URL=unix:///run/podman/podman.sock
       - MODELS_DIR=/models
       - MODELS_HOST_DIR=${MODELS_HOST_DIR}
-      - ENGINE_CACHE_HOST_DIR=${ENGINE_CACHE_HOST_DIR:-}
+      # Same host dir llama-switch uses (%h/.cache/llama-engine), so both launchers share
+      # strata's prepared /data and rstrata's compiled NVRTC kernels; .env may override it.
+      - ENGINE_CACHE_HOST_DIR=${ENGINE_CACHE_HOST_DIR:-/var/home/hbuddenberg/.cache/llama-engine}
       - ENGINE_NETWORK=nuc-infra_ai-isolated-net
       - GH_USER=${GH_USER}
       - ENGINE_PORTS=llama-cuda:5121,llama-atomic:5122,llama-tom:5123,llama-betelgeuse:5124,llama-ingx:5125,llama-rstrata:5126,llama-strata:5127
