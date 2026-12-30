@@ -712,6 +712,25 @@ def _engine_volume_args(engine: str) -> list[str]:
     return ["-v", f"{host_dir}:{target}:z"]
 
 
+def _strata_set_words(entry: dict) -> list[str]:
+    """The strata `extra` words (joined into STRATA_SET); the single KEY=VALUE check.
+    Raises HTTPException 503 when a word is not KEY=VALUE."""
+    extra = [str(x) for x in (entry["args"].get("extra") or [])]
+    for word in extra:
+        if not _STRATA_SET_WORD.fullmatch(word):
+            raise HTTPException(
+                503, f"Invalid extra {word!r} for engine {ENGINE_STRATA} (model "
+                     f"{entry['alias']!r}): STRATA_SET words must be KEY=VALUE without a leading '--'")
+    return extra
+
+
+def _validate_engine_entry(entry: dict) -> None:
+    """Reject a bad engine-specific config. start_engine calls it BEFORE stop_engine so
+    a bad config.toml never unloads the running engine. Raises HTTPException 503."""
+    if entry["engine"] == ENGINE_STRATA:
+        _strata_set_words(entry)
+
+
 def _engine_env_args(entry: dict, engine_key: str = "") -> dict:
     """Environment for the strata entrypoint: derived values first, [model] env wins
     (same precedence as llama_switch_render.render). Raises HTTPException 503 when an
@@ -724,12 +743,7 @@ def _engine_env_args(entry: dict, engine_key: str = "") -> dict:
         "CONTEXT": str(args.get("ctx_size", 65536)),
         "PORT": str(ENGINE_PORT),
     }
-    extra = [str(x) for x in (args.get("extra") or [])]
-    for word in extra:
-        if not _STRATA_SET_WORD.fullmatch(word):
-            raise HTTPException(
-                503, f"Invalid extra {word!r} for engine {ENGINE_STRATA} (model "
-                     f"{entry['alias']!r}): STRATA_SET words must be KEY=VALUE without a leading '--'")
+    extra = _strata_set_words(entry)
     if extra:
         env["STRATA_SET"] = " ".join(extra)
     if engine_key:
@@ -1230,6 +1244,7 @@ async def start_engine(entry: dict) -> None:
     at once with the exit code and the engine's last error lines (stop_engine()
     removes the container afterwards)."""
     global active_alias, _engine_key
+    _validate_engine_entry(entry)  # a bad config must not unload the running engine
     await stop_engine()
     # NVIDIA driver needs time to release the eGPU memory map
     await asyncio.sleep(VRAM_COOLDOWN_S)

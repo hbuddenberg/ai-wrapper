@@ -5,6 +5,7 @@ The wrapper must launch llama-strata (env-driven entrypoint), llama-rstrata
 llama-switch renderer does, keep the existing llama-server engines'
 commands byte-identical, and authenticate to engines that require a key.
 """
+import asyncio
 import logging
 import sys
 from pathlib import Path
@@ -432,6 +433,70 @@ def test_start_engine_rejects_bad_strata_extra_before_podman_run(monkeypatch):
     entry = _entry("llama-strata", "q", "p.strata", args={"extra": ["--mmap-experts"]})
     with pytest.raises(main.HTTPException):
         _drive_start_engine(monkeypatch, entry)
+
+
+def _patch_start_fakes(monkeypatch):
+    """Fake stop_engine/podman/httpx for start_engine; returns the ordered call log."""
+    log = []
+
+    async def fake_stop():
+        log.append("stop")
+
+    async def fake_podman(*args, **kw):
+        log.append(args[0])
+        return ""
+
+    async def fake_rc(*a, **k):
+        return 1
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *e):
+            return False
+
+        async def get(self, *a, **k):
+            return type("H", (), {"status_code": 200})()
+
+    async def no_sleep(*a, **k):
+        return None
+
+    monkeypatch.setattr(main, "stop_engine", fake_stop)
+    monkeypatch.setattr(main, "podman", fake_podman)
+    monkeypatch.setattr(main, "podman_rc", fake_rc)
+    monkeypatch.setattr(main.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(main.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(main, "ENGINE_PULL", False)
+    monkeypatch.setattr(main, "ENGINE_VRAM_RESERVE_MB", 0)
+    monkeypatch.setattr(main, "ENGINE_RAM_RESERVE_MB", 0)
+    monkeypatch.setattr(main, "ENGINE_CACHE_HOST_DIR", "")
+    return log
+
+
+def test_start_engine_bad_strata_extra_keeps_the_running_engine(monkeypatch):
+    log = _patch_start_fakes(monkeypatch)
+    monkeypatch.setattr(main, "active_alias", "running")
+    monkeypatch.setattr(main, "_engine_key", "old-key")
+    entry = _entry("llama-strata", "q", "p.strata", args={"extra": ["--mmap-experts"]})
+    with pytest.raises(main.HTTPException) as ei:
+        asyncio.run(main.start_engine(entry))
+    assert ei.value.status_code == 503
+    assert ei.value.detail == (
+        "Invalid extra '--mmap-experts' for engine llama-strata (model 'q'): "
+        "STRATA_SET words must be KEY=VALUE without a leading '--'")
+    assert log == []  # stop_engine and podman never called
+    assert main.active_alias == "running" and main._engine_key == "old-key"
+
+
+def test_start_engine_valid_strata_extra_still_stops_before_run(monkeypatch):
+    log = _patch_start_fakes(monkeypatch)
+    entry = _entry("llama-strata", "q", "p.strata", args={"extra": ["threads=4"]})
+    asyncio.run(main.start_engine(entry))
+    assert log[0] == "stop" and "run" in log and log.index("stop") < log.index("run")
 
 
 # --- strata mmproj warning (R3-005) ----------------------------------------------
