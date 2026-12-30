@@ -105,7 +105,8 @@ def _parse_engine_ports(env: str) -> dict:
     # so only the active engine's port is live at a time. Override via ENGINE_PORTS.
     out = {"llama-cuda": 5121, "llama-atomic": 5122, "llama-tom": 5123,
            "llama-betelgeuse": 5124, "llama-ingx": 5125,
-           "llama-rstrata": 5126, "llama-strata": 5127}
+           "llama-rstrata": 5126, "llama-strata": 5127,
+           "llama-fermion": 5129}  # 5128 is the wrapper itself
     for item in (env or "").split(","):
         if ":" in item:
             k, v = item.split(":", 1)
@@ -630,8 +631,11 @@ _WRAPPER_ONLY_ARGS = {
 # llama_switch_render.py (the host-side launcher) so both paths stay consistent.
 ENGINE_STRATA = "llama-strata"
 ENGINE_RSTRATA = "llama-rstrata"
-AUTH_ENGINES = {ENGINE_STRATA, ENGINE_RSTRATA}  # engines that reject unauthenticated calls
-ENGINE_CACHE_HOST_DIR = os.getenv("ENGINE_CACHE_HOST_DIR", "")  # host path; required for strata/rstrata volumes
+ENGINE_FERMION = "llama-fermion"  # proprietary Fermion runtime serving Neutrino-2 (weights: Fermion Community License 1.1)
+# Engines that reject unauthenticated calls. The start_engine load loop's /health probe stays
+# unauthenticated: the Fermion runtime answered /health without a key in the spike.
+AUTH_ENGINES = {ENGINE_STRATA, ENGINE_RSTRATA, ENGINE_FERMION}
+ENGINE_CACHE_HOST_DIR = os.getenv("ENGINE_CACHE_HOST_DIR", "")  # host path; required for strata/rstrata/fermion volumes
 # Per-launch key the wrapper hands to AUTH_ENGINES (the engine's published host port
 # bypasses the wrapper). Random, never the client key; set by start_engine, cleared by stop_engine.
 _engine_key = ""
@@ -653,6 +657,21 @@ def build_engine_command(entry: dict, engine_key: str = "") -> list[str]:
             log.warning("Engine %s has no mmproj support; dropping mmproj for %s",
                         entry["engine"], entry["alias"])
         return ["run"]
+    if entry["engine"] == ENGINE_FERMION:
+        # Weights are resolved by alias from FERMION_MODEL_DIR (see _engine_env_args);
+        # a directory --model would mean a TRTC container, so the alias is positional.
+        cmd = ["fermion", "serve", "neutrino-2",
+               "--host", "0.0.0.0", "--port", str(ENGINE_PORT)]
+        if "ctx_size" in args:
+            cmd += ["--ctx", str(args["ctx_size"])]
+        cmd += ["--served-model-name", entry["alias"]]
+        if "mmproj" in args:
+            log.warning("Engine %s has no mmproj support; dropping mmproj for %s",
+                        entry["engine"], entry["alias"])
+        if engine_key:
+            cmd += ["--api-key", engine_key]
+        cmd += [str(x) for x in args.get("extra", [])]
+        return cmd
     if entry["engine"] == ENGINE_RSTRATA:
         cmd = ["rustingstrata", "serve", "--gpu", "--backend", "cuda",
                "--model", f"{folder}/{entry['file']}",
@@ -696,7 +715,7 @@ def _engine_volume_args(engine: str) -> list[str]:
     host podman socket): unset means no volume, which leaves strata without /data
     (its prepared files are lost) and rstrata without /cache (kernels recompiled).
     """
-    target = {ENGINE_RSTRATA: "/cache", ENGINE_STRATA: "/data"}.get(engine)
+    target = {ENGINE_RSTRATA: "/cache", ENGINE_STRATA: "/data", ENGINE_FERMION: "/data"}.get(engine)
     if not target:
         return []
     if not ENGINE_CACHE_HOST_DIR:
@@ -732,9 +751,18 @@ def _validate_engine_entry(entry: dict) -> None:
 
 
 def _engine_env_args(entry: dict, engine_key: str = "") -> dict:
-    """Environment for the strata entrypoint: derived values first, [model] env wins
-    (same precedence as llama_switch_render.render). Raises HTTPException 503 when an
-    `extra` word is not KEY=VALUE (it is joined into STRATA_SET)."""
+    """Environment for the strata entrypoint and the fermion runtime: derived values
+    first, [model] env wins (same precedence as llama_switch_render.render). Raises
+    HTTPException 503 when a strata `extra` word is not KEY=VALUE (it is joined into
+    STRATA_SET)."""
+    if entry["engine"] == ENGINE_FERMION:
+        env = {
+            "FERMION_MODEL_DIR": f"/models/{entry['folder']}",
+            "HF_HUB_OFFLINE": "1",
+            "FERMION_NO_UPDATE_CHECK": "1",
+        }
+        env.update({str(k): str(v) for k, v in (entry.get("env") or {}).items()})
+        return env
     if entry["engine"] != ENGINE_STRATA:
         return {}
     args = entry["args"]
@@ -1271,9 +1299,12 @@ async def start_engine(entry: dict) -> None:
             # nodes (xserver_misc_device_t). label=disable lets the engine reach the GPU.
             "--security-opt", "label=disable",
         ]
-        if port:  # publish the engine on its dedicated host port (5121-5127)
+        if port:  # publish the engine on its dedicated host port (5121-5127, 5129)
             run_args += ["-p", f"{port}:{ENGINE_PORT}"]
         run_args += _engine_volume_args(entry["engine"])
+        if entry["engine"] == ENGINE_FERMION:
+            # the image runs as uid 1000 and writes HOME=/data: map it to the host user
+            run_args += ["--userns=keep-id"]
         for k, v in env_args.items():
             run_args += ["-e", f"{k}={v}"]
         if ENGINE_RAM_RESERVE_MB > 0:
