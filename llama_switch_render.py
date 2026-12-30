@@ -64,6 +64,20 @@ def _env_line(key: str, value) -> str:
     return f"Environment={key}={v}"
 
 
+_STRATA_SET_WORD_RE = re.compile(r"[A-Za-z0-9_.-]+=\S*")
+
+
+def _check_text(name: str, value, allow_space: bool = True) -> str:
+    """Values interpolated into Image=/Exec=/Description= must not split or corrupt the unit line:
+    control characters (incl. newline, tab, DEL) are refused, and whitespace too when `allow_space` is off."""
+    v = str(value)
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in v):
+        raise ValueError(f"{name} contains control characters: {v!r}")
+    if not allow_space and any(c.isspace() for c in v):
+        raise ValueError(f"{name} contains whitespace: {v!r}")
+    return v
+
+
 def _llama_server(m, a, alias, api_key):
     parts = ['llama-server', '-m', f'/models/{alias}/{m["file"]}', '--host', '0.0.0.0', '--port', '8080']
     parts += ['-c', str(a.get('ctx_size', DEFAULT_CTX))]
@@ -102,6 +116,10 @@ def render(cfg: dict, alias: str, api_key: str | None = None, cache_root: str = 
     engine = m['engine']
     model_alias = m['alias']  # required, like the pre-T7 heredoc (no folder-name fallback)
     image = m.get('image') or f'ghcr.io/hbuddenberg/{engine}:latest'
+    _check_text('[model] alias', model_alias)
+    _check_text('[model] file', m['file'])
+    _check_text('alias', alias)
+    _check_text('[model] image', image, allow_space=False)
     user_env = dict(m.get('env', {}))
     warnings: list[str] = []
     extras: list[str] = []
@@ -121,6 +139,10 @@ def render(cfg: dict, alias: str, api_key: str | None = None, cache_root: str = 
                    'StopTimeout=120']
         derived = {'MODEL_PATH': f'/models/{model_alias}/{m["file"]}',
                    'CONTEXT': a.get('ctx_size', DEFAULT_CTX), 'PORT': 8080}
+        for word in a.get('extra', []):
+            if not _STRATA_SET_WORD_RE.fullmatch(str(word)):
+                raise ValueError(f"invalid extra {str(word)!r} for llama-strata: "
+                                 f"STRATA_SET words must be KEY=VALUE without a leading '--'")
         if a.get('extra'):
             derived['STRATA_SET'] = ' '.join(a['extra'])
         if api_key:

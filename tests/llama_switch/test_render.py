@@ -58,7 +58,10 @@ def cfg_of(text):
     return tomllib.loads(text)
 
 
-def seed(engine, extra_model="", args='ctx_size = 16384\nextra = ["--threads", "4"]'):
+def seed(engine, extra_model="", args=None):
+    if args is None:  # strata words are KEY=VALUE (STRATA_SET); the other engines take CLI flags
+        args = ('ctx_size = 16384\nextra = ["threads=4"]' if engine == "llama-strata"
+                else 'ctx_size = 16384\nextra = ["--threads", "4"]')
     return cfg_of(f"""
 [model]
 alias  = "q4-{engine}"
@@ -329,3 +332,81 @@ def test_main_refuses_newline_env_and_writes_nothing(tmp_path, capsys):
     assert rc == 1
     assert not out.exists()
     assert "ERROR" in capsys.readouterr().err
+
+
+# --- review R1-002: image / alias / file are interpolated into Image=/Exec=/Description= ---
+
+def _cfg_with(**model):
+    m = {"alias": "m", "engine": "llama-cuda", "file": "m.gguf"}
+    m.update(model)
+    return {"model": m, "args": {}}
+
+
+@pytest.mark.parametrize("image", ["x\nExec=evil", "x\ry", "a\x00b", "a\x7fb", "a\tb", "a b", "a\x1bb"])
+def test_render_rejects_bad_image(image):
+    with pytest.raises(ValueError, match="image"):
+        r.render(_cfg_with(image=image), "m")
+
+
+@pytest.mark.parametrize("field", ["alias", "file"])
+@pytest.mark.parametrize("bad", ["x\ny", "x\ry", "a\x00b", "a\x7fb", "a\x1bb"])
+def test_render_rejects_control_characters_in_alias_and_file(field, bad):
+    with pytest.raises(ValueError, match=field):
+        r.render(_cfg_with(**{field: bad}), "m")
+
+
+@pytest.mark.parametrize("bad", ["x\ny", "a\x7fb"])
+def test_render_rejects_control_characters_in_alias_argument(bad):
+    with pytest.raises(ValueError, match="alias"):
+        r.render(_cfg_with(), bad)
+
+
+def test_main_refuses_newline_image_and_writes_nothing(tmp_path, capsys):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[model]\nalias = "m"\nengine = "llama-cuda"\nfile = "m.gguf"\n'
+                   'image = "x\\nExec=evil"\n[args]\nctx_size = 8192\n')
+    unit = tmp_path / "llama-engine.container"
+    unit.write_text("[Container]\nImage=x\nExec=y\n")
+    out = tmp_path / "out.container"
+    rc = r.main(["llama_switch_render.py", str(cfg), str(unit), "m", str(tmp_path / "nokey"), str(out)])
+    assert rc == 1
+    assert not out.exists() and unit.read_text() == "[Container]\nImage=x\nExec=y\n"
+    err = capsys.readouterr().err
+    assert err.startswith("ERROR: ") and "image" in err
+
+
+def test_render_still_accepts_normal_image_alias_file():
+    got = r.render(_cfg_with(image="localhost/llama-x:spike", alias="gemma-4-12b.it", file="a b.gguf"), "m")
+    assert got.image == "localhost/llama-x:spike"
+
+
+# --- review R3-004: STRATA_SET words must be KEY=VALUE ---
+
+@pytest.mark.parametrize("bad", ["--mmap-experts", "mmap-experts", "=x", "a b=1"])
+def test_strata_render_rejects_non_key_value_extra(bad):
+    cfg = seed("llama-strata", "", f'extra = ["kv=1", {bad!r}]'.replace("'", '"'))
+    with pytest.raises(ValueError, match=r"extra .*" + __import__("re").escape(repr(bad))):
+        r.render(cfg, "q4-llama-strata")
+
+
+def test_strata_render_accepts_key_value_extra():
+    cfg = seed("llama-strata", "", 'extra = ["moe_cache_mib=2400", "a.b-c=", "threads=4"]')
+    got = r.render(cfg, "q4-llama-strata")
+    assert 'Environment="STRATA_SET=moe_cache_mib=2400 a.b-c= threads=4"' in got.extras
+
+
+def test_rstrata_extra_is_not_restricted():
+    got = r.render(seed("llama-rstrata", "", 'extra = ["--kv", "q8"]'), "q4-llama-rstrata")
+    assert "--kv q8" in got.exec
+
+
+def test_main_refuses_flag_style_strata_extra_and_writes_nothing(tmp_path, capsys):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[model]\nalias = "m"\nengine = "llama-strata"\nfile = "p.strata"\n'
+                   '[args]\nextra = ["--mmap-experts"]\n')
+    unit = tmp_path / "llama-engine.container"
+    unit.write_text("[Container]\nImage=x\nExec=y\n")
+    out = tmp_path / "out.container"
+    rc = r.main(["llama_switch_render.py", str(cfg), str(unit), "m", str(tmp_path / "nokey"), str(out)])
+    assert rc == 1 and not out.exists()
+    assert "'--mmap-experts'" in capsys.readouterr().err

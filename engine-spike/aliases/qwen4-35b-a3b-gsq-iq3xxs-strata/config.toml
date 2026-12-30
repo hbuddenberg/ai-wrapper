@@ -13,4 +13,5 @@ default_max_tokens = 4096
 supports_reasoning = true
 supports_reasoning_effort = false
 supports_tools = true
-extra = ["--mmap-experts"]
+# extra words become STRATA_SET and must be KEY=VALUE (no leading "--"); experts are mmapped by default
+extra = []

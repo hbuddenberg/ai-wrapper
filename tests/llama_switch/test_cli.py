@@ -158,6 +158,9 @@ def test_short_override_persists_and_renders_seppia(home):
                                         ("strata", "llama-strata"), ("llama-seppia", "llama-seppia")])
 def test_short_names_accepted(home, short, full):
     h, _, _, _ = home
+    if full == "llama-strata":  # STRATA_SET words must be KEY=VALUE; gemma's llama-server flag would be refused
+        cfg = h / "models/gemma/config.toml"
+        cfg.write_text(cfg.read_text().replace('extra = ["--jinja"]', 'extra = ["threads=4"]'))
     p = run(home, "--set", "gemma", short)
     assert p.returncode == 0, p.stderr
     assert f"engine={full}" in p.stdout
@@ -185,6 +188,8 @@ def _snapshot(h, unit):
 @pytest.mark.parametrize("cfg", [
     CUDA_CFG.replace('file   = "g.gguf"', "file = "),          # D1: malformed toml
     CUDA_CFG.replace('alias  = "gemma"\n', ""),                # D3: no [model] alias
+    CUDA_CFG.replace('file   = "g.gguf"', 'file   = "g.gguf"\nimage = "x\\nExec=evil"'),   # R1-002: newline in image
+    CUDA_CFG.replace('engine = "llama-cuda"', 'engine = "llama-strata"'),            # R3-004: --jinja is not KEY=VALUE
 ])
 def test_failing_render_changes_nothing(home, cfg):
     h, unit, _, calls = home

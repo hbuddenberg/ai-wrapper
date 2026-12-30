@@ -62,7 +62,10 @@ llama-switch --set ornith-1.0-9b-heretic-mtp atomic  # orden clásico equivalent
   ingx); `rustingstrata serve` (rstrata), `seppia serve` (seppia) y
   `Exec=run` por variables de entorno (strata). Solo `ctx_size` y `extra`
   pasan a los engines no-llama (`mmproj` se ignora con aviso; en strata
-  `extra` se vuelve `STRATA_SET`).
+  `extra` se vuelve `STRATA_SET`, así que sus palabras deben ser
+  `KEY=VALUE`; cualquier otra se rechaza con ERROR y no se escribe nada).
+  El ai-wrapper no entrega su clave de cliente a strata/rstrata: genera una
+  clave de engine aleatoria por arranque y la usa en sus propias llamadas.
 - Opcional `[model] image = "..."` reemplaza `Image=` (default
   `ghcr.io/hbuddenberg/<engine>:latest`); `[model] env = { K = "v" }` agrega
   líneas `Environment=`. Las líneas propias del engine (volumen de caché en

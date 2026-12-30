@@ -70,7 +70,10 @@ llama-switch --set ornith-1.0-9b-heretic-mtp atomic  # equivalent classic order
   `rustingstrata serve` (rstrata), `seppia serve` (seppia) and env-driven
   `Exec=run` (strata). Only `ctx_size` and `extra` carry over to the
   non-llama engines (`mmproj` is ignored with a warning; for strata `extra`
-  becomes `STRATA_SET`).
+  becomes `STRATA_SET`, so its `extra` words must be `KEY=VALUE`; anything
+  else is refused with an ERROR and nothing is written). The ai-wrapper
+  does not hand its client key to strata/rstrata: it generates a random
+  per-launch engine key and uses it for its own calls to those engines.
 - Optional `[model] image = "..."` overrides `Image=` (default
   `ghcr.io/hbuddenberg/<engine>:latest`); `[model] env = { K = "v" }` adds
   `Environment=` lines. Engine-specific lines (cache volume under

@@ -107,6 +107,9 @@ services:
       - /run/user/1000/podman/podman.sock:/run/podman/podman.sock
       - ${MODELS_HOST_DIR:-./data/models}:/models:ro,z
       - ./data/api_keys.txt:/app/api_keys.txt:z
+      # Engine cache dir at the SAME path as on the host: the wrapper creates <dir>/<engine>
+      # (podman run -v uses host paths) before starting strata/rstrata.
+      - ${ENGINE_CACHE_HOST_DIR:-/var/home/hbuddenberg/.cache/llama-engine}:${ENGINE_CACHE_HOST_DIR:-/var/home/hbuddenberg/.cache/llama-engine}:z
       # API-backed providers (z.ai coding plan) — deploy-time credentials, never committed
       - ./data/api_providers.toml:/app/api_providers.toml:z
       # CLI-backed proxy models (Antigravity agy & Claude Code claude)

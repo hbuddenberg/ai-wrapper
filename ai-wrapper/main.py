@@ -632,10 +632,16 @@ ENGINE_STRATA = "llama-strata"
 ENGINE_RSTRATA = "llama-rstrata"
 AUTH_ENGINES = {ENGINE_STRATA, ENGINE_RSTRATA}  # engines that reject unauthenticated calls
 ENGINE_CACHE_HOST_DIR = os.getenv("ENGINE_CACHE_HOST_DIR", "")  # host path; required for strata/rstrata volumes
+# Per-launch key the wrapper hands to AUTH_ENGINES (the engine's published host port
+# bypasses the wrapper). Random, never the client key; set by start_engine, cleared by stop_engine.
+_engine_key = ""
+_STRATA_SET_WORD = re.compile(r"[A-Za-z0-9_.-]+=\S*")
 
 
-def build_engine_command(entry: dict) -> list[str]:
-    """Translate a config.toml [args] table into the engine's launch command."""
+def build_engine_command(entry: dict, engine_key: str = "") -> list[str]:
+    """Translate a config.toml [args] table into the engine's launch command.
+
+    `engine_key` is the per-launch engine key (rstrata --api-key); empty = none."""
     folder = f"/models/{entry['folder']}"
     # Guard by construction: every branch below reads the filtered dict, so a
     # future `if "default_max_tokens" in args:` branch is dead by construction.
@@ -643,6 +649,9 @@ def build_engine_command(entry: dict) -> list[str]:
     if entry["engine"] == ENGINE_STRATA:
         # The upstream entrypoint reads env vars (see _engine_env_args); the
         # container command is just its default subcommand.
+        if "mmproj" in args:
+            log.warning("Engine %s has no mmproj support; dropping mmproj for %s",
+                        entry["engine"], entry["alias"])
         return ["run"]
     if entry["engine"] == ENGINE_RSTRATA:
         cmd = ["rustingstrata", "serve", "--gpu", "--backend", "cuda",
@@ -653,8 +662,8 @@ def build_engine_command(entry: dict) -> list[str]:
         if "mmproj" in args:
             log.warning("Engine %s has no mmproj support; dropping mmproj for %s",
                         entry["engine"], entry["alias"])
-        if API_KEY:
-            cmd += ["--api-key", API_KEY]
+        if engine_key:
+            cmd += ["--api-key", engine_key]
         cmd += [str(x) for x in args.get("extra", [])]
         return cmd
     cmd = ["llama-server", "-m", f"{folder}/{entry['file']}",
@@ -693,12 +702,20 @@ def _engine_volume_args(engine: str) -> list[str]:
     if not ENGINE_CACHE_HOST_DIR:
         log.warning("ENGINE_CACHE_HOST_DIR unset: no %s volume for %s", target, engine)
         return []
-    return ["-v", f"{ENGINE_CACHE_HOST_DIR}/{engine}:{target}:z"]
+    host_dir = f"{ENGINE_CACHE_HOST_DIR}/{engine}"
+    try:
+        # the wrapper container mounts ENGINE_CACHE_HOST_DIR at the same path (compose)
+        os.makedirs(host_dir, exist_ok=True)
+    except OSError as exc:
+        log.warning("Cannot create engine cache dir %s (%s); podman will report it if missing",
+                    host_dir, exc)
+    return ["-v", f"{host_dir}:{target}:z"]
 
 
-def _engine_env_args(entry: dict) -> dict:
+def _engine_env_args(entry: dict, engine_key: str = "") -> dict:
     """Environment for the strata entrypoint: derived values first, [model] env wins
-    (same precedence as llama_switch_render.render)."""
+    (same precedence as llama_switch_render.render). Raises HTTPException 503 when an
+    `extra` word is not KEY=VALUE (it is joined into STRATA_SET)."""
     if entry["engine"] != ENGINE_STRATA:
         return {}
     args = entry["args"]
@@ -707,22 +724,27 @@ def _engine_env_args(entry: dict) -> dict:
         "CONTEXT": str(args.get("ctx_size", 65536)),
         "PORT": str(ENGINE_PORT),
     }
-    extra = args.get("extra") or []
+    extra = [str(x) for x in (args.get("extra") or [])]
+    for word in extra:
+        if not _STRATA_SET_WORD.fullmatch(word):
+            raise HTTPException(
+                503, f"Invalid extra {word!r} for engine {ENGINE_STRATA} (model "
+                     f"{entry['alias']!r}): STRATA_SET words must be KEY=VALUE without a leading '--'")
     if extra:
-        env["STRATA_SET"] = " ".join(str(x) for x in extra)
-    if API_KEY:
-        env["API_KEY"] = API_KEY
+        env["STRATA_SET"] = " ".join(extra)
+    if engine_key:
+        env["API_KEY"] = engine_key
     else:
-        log.warning("WRAPPER_API_KEY is empty: strata refuses non-loopback serving "
+        log.warning("No engine key: strata refuses non-loopback serving "
                     "without a key; engine %s will not be reachable", entry["alias"])
     env.update({str(k): str(v) for k, v in (entry.get("env") or {}).items()})
     return env
 
 
 def _engine_auth_headers(engine: str | None) -> dict:
-    """Bearer auth for engines launched with the wrapper key; llama-server family is open."""
-    if engine in AUTH_ENGINES and API_KEY:
-        return {"Authorization": f"Bearer {API_KEY}"}
+    """Bearer auth with the per-launch engine key; llama-server family is open."""
+    if engine in AUTH_ENGINES and _engine_key:
+        return {"Authorization": f"Bearer {_engine_key}"}
     return {}
 
 
@@ -793,7 +815,7 @@ async def podman_rc(*args: str, timeout: float | None = None) -> int:
 
 
 async def stop_engine() -> None:
-    global active_alias
+    global active_alias, _engine_key
     try:
         # Grace period 2s instead of 10s: llama-server is stateless inference,
         # no need to wait 10s for SIGTERM before SIGKILL during model swap.
@@ -814,6 +836,7 @@ async def stop_engine() -> None:
         # source of truth for "no engine is loaded" after a stop, including
         # failed swap recovery.
         active_alias = None
+        _engine_key = ""
 
 
 def _env_number(name: str, default: float) -> float:
@@ -1206,10 +1229,14 @@ async def start_engine(entry: dict) -> None:
     loop checks the container every ENGINE_EXIT_CHECK_S and, if it exited, fails
     at once with the exit code and the engine's last error lines (stop_engine()
     removes the container afterwards)."""
-    global active_alias
+    global active_alias, _engine_key
     await stop_engine()
     # NVIDIA driver needs time to release the eGPU memory map
     await asyncio.sleep(VRAM_COOLDOWN_S)
+    # Engines that require a key get a fresh random one per launch (independent of
+    # WRAPPER_API_KEY, which must never reach an engine's argv/env).
+    _engine_key = secrets.token_urlsafe(32) if entry["engine"] in AUTH_ENGINES else ""
+    env_args = _engine_env_args(entry, _engine_key)  # raises before any podman run
 
     models_host = MODELS_HOST_DIR or "/models"
     image = f"ghcr.io/{GH_USER}/{entry['engine']}:latest"
@@ -1231,7 +1258,7 @@ async def start_engine(entry: dict) -> None:
     if port:  # publish the engine on its dedicated host port (5121-5127)
         run_args += ["-p", f"{port}:{ENGINE_PORT}"]
     run_args += _engine_volume_args(entry["engine"])
-    for k, v in _engine_env_args(entry).items():
+    for k, v in env_args.items():
         run_args += ["-e", f"{k}={v}"]
     if ENGINE_RAM_RESERVE_MB > 0:
         total = _host_mem_total_mib()
@@ -1240,7 +1267,7 @@ async def start_engine(entry: dict) -> None:
             run_args += ["--memory", f"{total - ENGINE_RAM_RESERVE_MB}m"]
         else:
             log.warning("MemTotal unknown or below the reserve; ENGINE_RAM_RESERVE_MB cap not applied")
-    run_args += ["-v", f"{models_host}:/models:ro,z", image, *build_engine_command(entry)]
+    run_args += ["-v", f"{models_host}:/models:ro,z", image, *build_engine_command(entry, _engine_key)]
     await podman(*run_args)
 
     timeout = float(entry["args"].get("load_timeout", DEFAULT_LOAD_TIMEOUT_S))
