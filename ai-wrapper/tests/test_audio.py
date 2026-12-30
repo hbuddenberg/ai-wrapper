@@ -1156,6 +1156,7 @@ def test_qwen_cpu_sidecar_receives_codec_path(monkeypatch, tmp_path):
     (qwen_dir / "qwen-talker-1.7b-base-Q4_K_M.gguf").write_bytes(b"gguf")
     (qwen_dir / "qwen-tokenizer-12hz-Q8_0.gguf").write_bytes(b"codec")
     run_envs = []
+    sent_payloads = []
 
     async def fake_podman(*args, timeout=None):
         if args[:2] == ("container", "exists"):
@@ -1166,6 +1167,7 @@ def test_qwen_cpu_sidecar_receives_codec_path(monkeypatch, tmp_path):
 
     async def fake_post(url, kwargs):
         if url.endswith("/v1/audio/speech"):
+            sent_payloads.append(kwargs["json"])
             return httpx.Response(
                 200,
                 content=_make_wav_bytes(0.2),
@@ -1187,12 +1189,13 @@ def test_qwen_cpu_sidecar_receives_codec_path(monkeypatch, tmp_path):
     with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
         r = client.post(
             "/v1/audio/speech",
-            json={"model": "qwen-tts", "voice": "qwen-v1", "input": "hola", "mode": "base", "variant": "1.7b-base-q4"},
+            json={"model": "qwen-tts", "voice": "qwen-v1", "input": "hola", "language": "es", "mode": "base", "variant": "1.7b-base-q4"},
         )
 
     assert r.status_code == 200
     assert run_envs, "qwen sidecar was not started"
     assert "CODEC_PATH=/models/qwen-tts/qwen-tokenizer-12hz-Q8_0.gguf" in run_envs[0]
+    assert sent_payloads and sent_payloads[0]["language"] == "spanish"
 
 
 def test_qwen_language_codes_map_to_codec_names():

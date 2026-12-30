@@ -1304,9 +1304,9 @@ def build_router(host: Any) -> APIRouter:
         if target_model == "qwen-tts":
             qwen_variant, qwen_entry = _resolve_qwen_variant(variant, mode)
             container_env = {
-            "MODEL_PATH": f"/models/qwen-tts/{qwen_entry['filename']}",
-            "CODEC_PATH": f"/models/qwen-tts/{QWEN_TTS_TOKENIZER}",
-        }
+                "MODEL_PATH": f"/models/qwen-tts/{qwen_entry['filename']}",
+                "CODEC_PATH": f"/models/qwen-tts/{QWEN_TTS_TOKENIZER}",
+            }
 
         ref_wav_b64 = ""
         if target_model == "qwen-tts" and qwen_entry is not None and qwen_entry["mode"] in ("customvoice", "voicedesign"):
@@ -1327,7 +1327,7 @@ def build_router(host: Any) -> APIRouter:
             payload["ref_wav_b64"] = ref_wav_b64
             payload["ref_text"] = str(meta.get("ref_text") or "")
             if target_model == "qwen-tts":
-                payload["language"] = language
+                payload["language"] = _qwen_language_name(language)
                 if instruct and instruct.strip():
                     payload["instruct"] = instruct.strip()
 
