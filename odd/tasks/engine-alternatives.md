@@ -14,6 +14,7 @@ with qwen4-35b-a3b-gsq-iq3xxs, bench against Betelgeuse; integrate into ai-wrapp
 - S8: Bench model = "qwen4-35b-a3b-gsq-iq3xxs".
 - S9: "revusq u vortuge los hayasgos" (= revisá y corregí los hallazgos): fix the 7 advisory findings of review-d4dce5541a3a9789 (R1-001, R1-002, R3-001..R3-005, claims verbatim in L39).
 - S10: "me falta que ademas elimines del codigi los rastris de seppia" (= eliminá del código los rastros de Seppia).
+- S11: "aplicalo" (after the list of open advisories (a)-(e) and the branch/worktree cleanup): fix advisories (a)-(e) from L45, then delete the engine-alternatives branch and worktree.
 
 ## Tasks
 - [x] T0 (S1,S7): worktree ../llama-cpp-worktrees/engine-alternatives on branch engine-alternatives (from origin/main fb6d300) — inline
@@ -29,6 +30,11 @@ with qwen4-35b-a3b-gsq-iq3xxs, bench against Betelgeuse; integrate into ai-wrapp
 
 - [x] T11 (S10): remove Seppia from code — llama-seppia/ dir, llama-switch short name + help/error text, llama_switch_render _seppia dialect, its tests, README lines, bench.py comment; the Log keeps its history — worker
 - [x] T12 (S9, T10 risk): ai-wrapper validates strata extras (KEY=VALUE) BEFORE stop_engine, so a bad config never unloads the running engine — worker
+
+- [ ] T13 (S11 a,d): ai-wrapper — KEY=VALUE word must start with [A-Za-z0-9_]; clear _engine_key when podman pull/run raises before the engine is up — worker
+- [ ] T14 (S11 a,c,e): llama-switch/renderer — same KEY=VALUE rule; _check_text on [model] engine; persist an --set engine override into config.toml only after a successful render — worker
+- [ ] T15 (S11 b): auto-upgrade.sh + nuc-infra/scripts/release.sh mkdir -p the engine cache dir before podman-compose up — worker
+- [ ] T16 (S11): delete branch + worktree engine-alternatives after T13-T15 are on main — parent
 
 ## Log
 - L1: "me gusatria hacer un worktree para poder implemetar strata, com alternativa a betelgeuse , lo cual se que necesitaremos homologar informaicon desde la config.toml para que pueda funcionar en este engine... ademas quiero que revises el custom llama.cpp del repositorio https://github.com/sudoingX/qwen4-35b-mtp/tree/main/rtx-3060 me gustaria tener otra alternativa de motor que pudieramso probar y ver si tiene ventajas... Seppia tambien para poder probarlo..."
@@ -89,3 +95,4 @@ with qwen4-35b-a3b-gsq-iq3xxs, bench against Betelgeuse; integrate into ai-wrapp
 - L44: T11 committed (seppia removed: llama-seppia/, llama-switch short name + texts, renderer dialect, tests retargeted to rstrata, README, bench.py; `--set seppia` now rejected as unknown engine and changes nothing; an engine="llama-seppia" config would fall back to the llama-server dialect; llama_switch 88 passed; git grep seppia outside odd/ = 0). T12 committed (start_engine validates strata extras first via _validate_engine_entry/_strata_set_words: bad config → 503, stop_engine/podman never called, active_alias and _engine_key unchanged; ai-wrapper 326 passed).
 - L45: Native review review-4946961ca0a2ab23 over 9c39828..14d82e9 (risk claude-opus-5-5, reliability gemini-4-hydrogen, escalated item 2) APPROVED + acknowledged. Independent verify (my9irdtp): S9/T10, S10/T11, T12 MET; 18-case probe shows the client key never reaches engine argv/env/logs; renderer differential byte-identical on 12 llama-server/rstrata configs. Advisory (later work): (a) KEY=VALUE regex `[A-Za-z0-9_.-]+=\S*` still accepts leading dashes (`--kv=q8`) — review R3-001 + verify #1; (b) compose bind mount of the cache dir needs the host dir to exist on a fresh host — review R3-002 + verify #3 (exists on this host); (c) renderer does not check [model] engine for control chars before Description= — review R3-003; (d) _engine_key stays set if podman run raises before the health loop — review R3-004; (e) a failed `llama-switch --set <x> <engine>` still persists engine= in config.toml first (pre-existing ordering) — verify #2. Delivered: main 14d82e9, ~/llama-cpp ff, spike aliases reinstalled (gsq-iq3xxs-strata extra=[]), `--set seppia` rejected in the live llama-switch; ai-wrapper CI + production recreate running.
 - L46: Production recreated: CI ai-wrapper run 52716908356 success; image 02eadec → 7fcaedd; /health ok; cache dir mounted at the same path; per-launch key + early validation present in /app/main.py; engine reloaded (qwen4-35b-a3b-abliterated-gsq-iq3xxs, betelgeuse) in 40 s.
+- L47: User: "aplicalo" → T13-T16 opened for advisories (a)-(e) and the branch/worktree cleanup.
