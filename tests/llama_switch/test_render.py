@@ -9,6 +9,7 @@ import llama_switch_render as r
 
 REPO = Path(__file__).resolve().parents[2]
 BEL_CFG = REPO / "llama-betelgeuse" / "qwen4-35b-a3b.config.toml"
+FERMION_CFG = REPO / "llama-fermion" / "neutrino-2.config.toml"
 
 CUDA_TOML = """
 [model]
@@ -156,11 +157,86 @@ def test_rstrata_dialect_mmproj_warns():
     assert got.warnings == ["WARN: mmproj ignorado para engine llama-rstrata (solo llama-server)"]
 
 
+FERMION_ENV = ["Environment=FERMION_MODEL_DIR=/models/q4-llama-fermion", "Environment=HF_HUB_OFFLINE=1",
+               "Environment=FERMION_NO_UPDATE_CHECK=1"]
+
+
+def test_fermion_dialect():
+    cfg = seed("llama-fermion", 'image = "localhost/llama-fermion:spike"',
+               'ctx_size = 65536\nn_gpu_layers = 99\ndefault_max_tokens = 4096\n'
+               'extra = ["--kv", "compact", "--parallel", "1"]')
+    got = r.render(cfg, "q4-llama-fermion", "sk-1")
+    assert got.engine == "llama-fermion"
+    assert got.image == "localhost/llama-fermion:spike"
+    assert got.exec == ("fermion serve neutrino-2 --host 0.0.0.0 --port 8080 --ctx 65536 "
+                        "--served-model-name q4-llama-fermion --api-key sk-1 --kv compact --parallel 1")
+    assert got.extras == ["Volume=%h/.cache/llama-engine/llama-fermion:/data:z", "UserNS=keep-id", *FERMION_ENV]
+    assert got.warnings == []
+
+
+def test_fermion_default_image_ctx_and_no_key():
+    got = r.render(seed("llama-fermion", args='extra = ["--parallel", "1"]'), "q4-llama-fermion")
+    assert got.image == "ghcr.io/hbuddenberg/llama-fermion:latest"
+    assert got.exec == ("fermion serve neutrino-2 --host 0.0.0.0 --port 8080 --ctx 65536 "
+                        "--served-model-name q4-llama-fermion --parallel 1")
+    assert "--api-key" not in got.exec
+
+
+def test_fermion_without_extra():
+    got = r.render(seed("llama-fermion", args="ctx_size = 4096"), "q4-llama-fermion", "sk-1")
+    assert got.exec == ("fermion serve neutrino-2 --host 0.0.0.0 --port 8080 --ctx 4096 "
+                        "--served-model-name q4-llama-fermion --api-key sk-1")
+
+
+def test_fermion_extra_is_shell_quoted():
+    got = r.render(seed("llama-fermion", args='extra = ["--effort", "a b"]'), "q4-llama-fermion")
+    assert got.exec.endswith("--served-model-name q4-llama-fermion --effort 'a b'")
+
+
+def test_fermion_mmproj_warns_and_is_not_emitted():
+    cfg = seed("llama-fermion", args='ctx_size = 8192\nmmproj = "mm.gguf"')
+    got = r.render(cfg, "q4-llama-fermion", cache_root="/c")
+    assert "mmproj" not in got.exec and "mm.gguf" not in got.exec
+    assert got.extras[0] == "Volume=/c/llama-fermion:/data:z"
+    assert got.warnings == ["WARN: mmproj ignorado para engine llama-fermion (solo llama-server)"]
+
+
+def test_fermion_model_env_is_appended_last_and_wins():
+    cfg = seed("llama-fermion", 'env = { HF_HUB_OFFLINE = "0", FOO = "bar" }')
+    got = r.render(cfg, "q4-llama-fermion")
+    assert got.extras == ["Volume=%h/.cache/llama-engine/llama-fermion:/data:z", "UserNS=keep-id",
+                          "Environment=FERMION_MODEL_DIR=/models/q4-llama-fermion", "Environment=HF_HUB_OFFLINE=0",
+                          "Environment=FERMION_NO_UPDATE_CHECK=1", "Environment=FOO=bar"]
+
+
+def test_fermion_reference_config_renders():
+    cfg = tomllib.loads(FERMION_CFG.read_text())
+    got = r.render(cfg, "neutrino-2", "sk-1")
+    assert got.engine == "llama-fermion"
+    assert got.image == "ghcr.io/hbuddenberg/llama-fermion:latest"
+    assert got.exec == ("fermion serve neutrino-2 --host 0.0.0.0 --port 8080 --ctx 65536 "
+                        "--served-model-name neutrino-2 --api-key sk-1 --kv compact --parallel 1 "
+                        "--stuck-detector enforce")
+    assert cfg["model"]["file"] == "neutrino-2-server.weights"
+    assert "Environment=FERMION_MODEL_DIR=/models/neutrino-2" in got.extras
+
+
+def test_fermion_unit_block_is_a_valid_container_section():
+    got = r.render(seed("llama-fermion"), "q4-llama-fermion", "k")
+    out = r.update_unit(UNIT, got, "q4-llama-fermion")
+    block = "\n".join(["# >>> llama-switch engine extras", *got.extras, "# <<< llama-switch engine extras"])
+    assert block in out
+    assert "UserNS=keep-id" in out and "Exec=fermion serve neutrino-2 " in out
+    llama = r.render(cfg_of(CUDA_TOML), "g")
+    assert "UserNS" not in r.update_unit(out, llama, "g")  # switching back removes the block
+
+
+
 REMOVED_ENGINE = "sep" + "pia"  # dropped engine; spelled split so the tree has no literal trace of it
 
 
 def test_removed_engine_falls_back_to_llama_server_dialect():
-    # render() only special-cases rstrata/strata; any other engine name (here the removed one)
+    # render() only special-cases rstrata/strata/fermion; any other engine name (here the removed one)
     # takes the generic llama-server path: no dedicated command, no cache volume, no mmproj warning.
     engine = f"llama-{REMOVED_ENGINE}"
     got = r.render(seed(engine), f"q4-{engine}")
@@ -268,6 +344,11 @@ def test_host_dirs_expand_home():
     got = r.render(seed("llama-rstrata"), "q4-llama-rstrata")
     assert r.host_dirs(got, "/home/u") == ["/home/u/.cache/llama-engine/llama-rstrata"]
     assert r.host_dirs(r.render(cfg_of(CUDA_TOML), "g"), "/home/u") == []
+
+
+def test_host_dirs_fermion_reports_cache_dir():
+    got = r.render(seed("llama-fermion"), "q4-llama-fermion")
+    assert r.host_dirs(got, "/home/u") == ["/home/u/.cache/llama-engine/llama-fermion"]
 
 
 # ---------- verifier fixes ----------

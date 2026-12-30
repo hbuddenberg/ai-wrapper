@@ -3,7 +3,7 @@
 #
 #   llama-switch --list                      lista modelos + engine, marca el activo
 #   llama-switch --set <alias> [engine]      cambia de modelo (engine opcional: tom/atomic/bonsai/cuda/bel/
-#                                            ingx/rstrata/strata)
+#                                            ingx/rstrata/strata/fermion)
 #   llama-switch --set <alias> cuda          cambia Y persiste el engine en config.toml
 #
 # Si el motor está ocupado, difiere sin tocar nada.
@@ -18,7 +18,7 @@ RENDER_PY="$(dirname "$(readlink -f "$0")")/llama_switch_render.py"
 usage() {
     echo "uso:"
     echo "  llama-switch --list                        lista modelos + engine (activo con >)"
-    echo "  llama-switch <alias> --set <engine>        cambia modelo forzando engine (tom|atomic|bonsai|cuda|bel|ingx|rstrata|strata)"
+    echo "  llama-switch <alias> --set <engine>        cambia modelo forzando engine (tom|atomic|bonsai|cuda|bel|ingx|rstrata|strata|fermion)"
     echo "  llama-switch --set <alias> [engine]        equivalente, orden clásico"
     exit 1
 }
@@ -34,8 +34,9 @@ short2full() {
         ingx)    echo llama-ingx ;;
         rstrata) echo llama-rstrata ;;
         strata)  echo llama-strata ;;
+        fermion) echo llama-fermion ;;
         llama-tom|llama-atomic|llama-bonsai|llama-cuda|llama-betelgeuse) echo "$1" ;;
-        llama-ingx|llama-rstrata|llama-strata) echo "$1" ;;
+        llama-ingx|llama-rstrata|llama-strata|llama-fermion) echo "$1" ;;
         *) echo "" ;;
     esac
 }
@@ -80,7 +81,7 @@ if [ "${1:-}" = "--set" ] || [ "${2:-}" = "--set" ]; then
     cfg_engine=$(grep -oP '^engine\s*=\s*"\K[^"]+' "$dir/config.toml")
     if [ -n "$override" ]; then
         ENGINE=$(short2full "$override")
-        [ -z "$ENGINE" ] && { echo "ERROR: engine inválido '$override' (usá tom/atomic/bonsai/cuda/bel/ingx/rstrata/strata)"; exit 1; }
+        [ -z "$ENGINE" ] && { echo "ERROR: engine inválido '$override' (usá tom/atomic/bonsai/cuda/bel/ingx/rstrata/strata/fermion)"; exit 1; }
         if [ "$ENGINE" != "$cfg_engine" ]; then
             # Not persisted yet: edit a temp copy next to config.toml and render from it. It replaces
             # config.toml only after a successful render (a failed render or a DEFER leaves config.toml as is).

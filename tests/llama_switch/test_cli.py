@@ -154,6 +154,28 @@ def test_short_override_persists_and_renders_rstrata(home):
     assert "Volume=%h/.cache/llama-engine/llama-rstrata:/cache:z\n" in text
 
 
+def test_short_override_persists_and_renders_fermion(home):
+    h, unit, _, _ = home
+    p = run(home, "gemma", "--set", "fermion")
+    assert p.returncode == 0, p.stderr
+    assert "config.toml actualizado: llama-cuda → llama-fermion (persistente)" in p.stdout
+    assert "switch → alias=gemma engine=llama-fermion" in p.stdout
+    assert "WARN: mmproj ignorado para engine llama-fermion (solo llama-server)" in p.stderr
+    assert 'engine = "llama-fermion"' in (h / "models/gemma/config.toml").read_text()
+    text = unit.read_text()
+    assert ("Exec=fermion serve neutrino-2 --host 0.0.0.0 --port 8080 --ctx 8192 --served-model-name gemma "
+            "--api-key sk-secret --jinja\n") in text
+    assert """# >>> llama-switch engine extras
+Volume=%h/.cache/llama-engine/llama-fermion:/data:z
+UserNS=keep-id
+Environment=FERMION_MODEL_DIR=/models/gemma
+Environment=HF_HUB_OFFLINE=1
+Environment=FERMION_NO_UPDATE_CHECK=1
+# <<< llama-switch engine extras
+""" in text
+    assert (h / ".cache/llama-engine/llama-fermion").is_dir()
+
+
 def test_removed_engine_is_rejected_and_changes_nothing(home):
     h, unit, _, calls = home
     cfg = h / "models/gemma/config.toml"
@@ -161,13 +183,13 @@ def test_removed_engine_is_rejected_and_changes_nothing(home):
     removed = "sep" + "pia"  # dropped engine; spelled split so the tree has no literal trace of it
     p = run(home, "gemma", "--set", removed)
     assert p.returncode == 1
-    assert p.stdout == f"ERROR: engine inválido '{removed}' (usá tom/atomic/bonsai/cuda/bel/ingx/rstrata/strata)\n"
+    assert p.stdout == f"ERROR: engine inválido '{removed}' (usá tom/atomic/bonsai/cuda/bel/ingx/rstrata/strata/fermion)\n"
     assert cfg.read_bytes() == before_cfg and unit.read_bytes() == before_unit
     assert not calls.exists()
 
 
 @pytest.mark.parametrize("short,full", [("ingx", "llama-ingx"), ("rstrata", "llama-rstrata"),
-                                        ("strata", "llama-strata")])
+                                        ("strata", "llama-strata"), ("fermion", "llama-fermion")])
 def test_short_names_accepted(home, short, full):
     h, _, _, _ = home
     if full == "llama-strata":  # STRATA_SET words must be KEY=VALUE; gemma's llama-server flag would be refused
@@ -184,7 +206,7 @@ def test_unknown_engine_exits_1_and_changes_nothing(home):
     before_cfg, before_unit = cfg.read_text(), unit.read_text()
     p = run(home, "--set", "gemma", "foo")
     assert p.returncode == 1
-    assert p.stdout == "ERROR: engine inválido 'foo' (usá tom/atomic/bonsai/cuda/bel/ingx/rstrata/strata)\n"
+    assert p.stdout == "ERROR: engine inválido 'foo' (usá tom/atomic/bonsai/cuda/bel/ingx/rstrata/strata/fermion)\n"
     assert cfg.read_text() == before_cfg and unit.read_text() == before_unit
     assert not calls.exists()
 

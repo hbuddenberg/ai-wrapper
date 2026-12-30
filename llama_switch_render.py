@@ -5,6 +5,8 @@ Stdlib only (python3.11+ tomllib). Engine dialects:
   llama-* (tom, atomic, bonsai, cuda, betelgeuse, ingx)  llama-server flags (unchanged)
   llama-rstrata   rustingstrata serve --gpu --backend cuda --model ... --ctx ... --addr 0.0.0.0:8080 --alias ...
   llama-strata    Exec=run; settings via Environment= (MODEL_PATH, CONTEXT, PORT, STRATA_SET, API_KEY)
+  llama-fermion   fermion serve neutrino-2 --host 0.0.0.0 --port 8080 --ctx ... --served-model-name ...
+                  (weights found via FERMION_MODEL_DIR=/models/<alias>; image runs as uid 1000: UserNS=keep-id)
 
 config.toml keys (model.alias/engine/file are required; the rest optional):
 
@@ -101,6 +103,14 @@ def _rstrata(m, a, alias, api_key):
     return ' '.join(parts)
 
 
+def _fermion(m, a, alias, api_key):
+    parts = ['fermion', 'serve', 'neutrino-2', '--host', '0.0.0.0', '--port', '8080',
+             '--ctx', str(a.get('ctx_size', DEFAULT_CTX)), '--served-model-name', alias]
+    if api_key: parts += ['--api-key', api_key]
+    parts += [shlex.quote(x) for x in a.get('extra', [])]
+    return ' '.join(parts)
+
+
 def render(cfg: dict, alias: str, api_key: str | None = None, cache_root: str = DEFAULT_CACHE_ROOT) -> Rendered:
     m = cfg['model']
     a = cfg.get('args', {})
@@ -116,7 +126,7 @@ def render(cfg: dict, alias: str, api_key: str | None = None, cache_root: str = 
     warnings: list[str] = []
     extras: list[str] = []
 
-    if engine in ('llama-rstrata', 'llama-strata') and a.get('mmproj'):
+    if engine in ('llama-rstrata', 'llama-strata', 'llama-fermion') and a.get('mmproj'):
         warnings.append(f'WARN: mmproj ignorado para engine {engine} (solo llama-server)')
 
     if engine == 'llama-rstrata':
@@ -136,6 +146,12 @@ def render(cfg: dict, alias: str, api_key: str | None = None, cache_root: str = 
             derived['STRATA_SET'] = ' '.join(a['extra'])
         if api_key:
             derived['API_KEY'] = api_key
+        derived.update(user_env)  # [model] env wins over derived values, keeps derived order
+        user_env = derived
+    elif engine == 'llama-fermion':
+        exec_line = _fermion(m, a, model_alias, api_key)
+        extras += [f'Volume={cache_root}/{engine}:/data:z', 'UserNS=keep-id']
+        derived = {'FERMION_MODEL_DIR': f'/models/{model_alias}', 'HF_HUB_OFFLINE': 1, 'FERMION_NO_UPDATE_CHECK': 1}
         derived.update(user_env)  # [model] env wins over derived values, keeps derived order
         user_env = derived
     else:
