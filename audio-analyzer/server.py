@@ -1,6 +1,7 @@
 import base64
 import io
 import math
+import os
 import re
 import subprocess
 import tempfile
@@ -31,13 +32,16 @@ _encoder_lock = threading.Lock()
 _voice_encoder: Optional[VoiceEncoder] = None
 
 
+WHISPER_MODEL_NAME = os.environ.get("WHISPER_MODEL", "small")
+
+
 def get_whisper_model() -> WhisperModel:
-    """Return a cached CPU int8 faster-whisper base model."""
+    """Return a cached CPU int8 faster-whisper model (WHISPER_MODEL, default small)."""
     global _whisper_model
     if _whisper_model is None:
         with _whisper_lock:
             if _whisper_model is None:
-                _whisper_model = WhisperModel("base", device="cpu", compute_type="int8")
+                _whisper_model = WhisperModel(WHISPER_MODEL_NAME, device="cpu", compute_type="int8")
     return _whisper_model
 
 

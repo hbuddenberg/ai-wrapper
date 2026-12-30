@@ -16,6 +16,9 @@ RUN pip install --no-cache-dir \
     "uvicorn[standard]" \
     yt-dlp
 
+# Bake the default Whisper model so sidecar starts do not download it at runtime
+RUN python -c "from faster_whisper import WhisperModel; WhisperModel('small', device='cpu', compute_type='int8')"
+
 WORKDIR /app
 COPY server.py /app/server.py
 
