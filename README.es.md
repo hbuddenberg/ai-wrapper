@@ -59,7 +59,7 @@ llama-switch --set ornith-1.0-9b-heretic-mtp atomic  # orden clásico equivalent
 - `--set <engine>` persiste la elección en el config.toml del modelo.
 - Los dialectos por engine viven en `llama_switch_render.py` (junto al
   script): flags de llama-server para `llama-*` (tom/atomic/bonsai/cuda/bel/
-  ingx); `rustingstrata serve` (rstrata), `seppia serve` (seppia) y
+  ingx); `rustingstrata serve` (rstrata) y
   `Exec=run` por variables de entorno (strata). Solo `ctx_size` y `extra`
   pasan a los engines no-llama (`mmproj` se ignora con aviso; en strata
   `extra` se vuelve `STRATA_SET`, así que sus palabras deben ser

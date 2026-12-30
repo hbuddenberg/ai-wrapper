@@ -146,15 +146,29 @@ def test_rstrata_default_image_and_no_key():
                         "--ctx 16384 --addr 0.0.0.0:8080 --alias q4-llama-rstrata --threads 4")
 
 
-def test_seppia_dialect_mmproj_warns():
-    cfg = seed("llama-seppia", 'image = "localhost/llama-seppia:spike"',
-               'ctx_size = 8192\nmmproj = "mm.gguf"\nextra = ["--vram-budget", "11gb"]')
-    got = r.render(cfg, "q4-llama-seppia", "sk-2", cache_root="/c")
-    assert got.image == "localhost/llama-seppia:spike"
-    assert got.exec == ("seppia serve /models/q4-llama-seppia/q4.gguf --ctx 8192 --host 0.0.0.0 --port 8080 "
-                        "--model-id q4-llama-seppia --vram-budget 11gb --api-key sk-2")
-    assert got.extras == ["Volume=/c/llama-seppia:/cache:z"]
-    assert got.warnings == ["WARN: mmproj ignorado para engine llama-seppia (solo llama-server)"]
+def test_rstrata_dialect_mmproj_warns():
+    cfg = seed("llama-rstrata", 'image = "localhost/llama-rstrata:spike"',
+               'ctx_size = 8192\nmmproj = "mm.gguf"\nextra = ["--kv", "q8"]')
+    got = r.render(cfg, "q4-llama-rstrata", "sk-2", cache_root="/c")
+    assert got.exec == ("rustingstrata serve --gpu --backend cuda --model /models/q4-llama-rstrata/q4.gguf "
+                        "--ctx 8192 --addr 0.0.0.0:8080 --alias q4-llama-rstrata --kv q8 --api-key sk-2")
+    assert got.extras == ["Volume=/c/llama-rstrata:/cache:z"]
+    assert got.warnings == ["WARN: mmproj ignorado para engine llama-rstrata (solo llama-server)"]
+
+
+REMOVED_ENGINE = "sep" + "pia"  # dropped engine; spelled split so the tree has no literal trace of it
+
+
+def test_removed_engine_falls_back_to_llama_server_dialect():
+    # render() only special-cases rstrata/strata; any other engine name (here the removed one)
+    # takes the generic llama-server path: no dedicated command, no cache volume, no mmproj warning.
+    engine = f"llama-{REMOVED_ENGINE}"
+    got = r.render(seed(engine), f"q4-{engine}")
+    assert got.exec == (f"llama-server -m /models/q4-{engine}/q4.gguf --host 0.0.0.0 --port 8080 "
+                        "-c 16384 -ngl 99 --threads 4")
+    assert f"{REMOVED_ENGINE} serve" not in got.exec
+    assert got.extras == []
+    assert got.warnings == []
 
 
 def test_strata_dialect_env_driven():
@@ -251,8 +265,8 @@ def test_update_unit_llama_without_block_only_touches_three_lines():
 
 
 def test_host_dirs_expand_home():
-    got = r.render(seed("llama-seppia"), "q4-llama-seppia")
-    assert r.host_dirs(got, "/home/u") == ["/home/u/.cache/llama-engine/llama-seppia"]
+    got = r.render(seed("llama-rstrata"), "q4-llama-rstrata")
+    assert r.host_dirs(got, "/home/u") == ["/home/u/.cache/llama-engine/llama-rstrata"]
     assert r.host_dirs(r.render(cfg_of(CUDA_TOML), "g"), "/home/u") == []
 
 

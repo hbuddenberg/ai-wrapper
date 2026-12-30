@@ -4,7 +4,6 @@ Stdlib only (python3.11+ tomllib). Engine dialects:
 
   llama-* (tom, atomic, bonsai, cuda, betelgeuse, ingx)  llama-server flags (unchanged)
   llama-rstrata   rustingstrata serve --gpu --backend cuda --model ... --ctx ... --addr 0.0.0.0:8080 --alias ...
-  llama-seppia    seppia serve <gguf> --ctx ... --host 0.0.0.0 --port 8080 --model-id ...
   llama-strata    Exec=run; settings via Environment= (MODEL_PATH, CONTEXT, PORT, STRATA_SET, API_KEY)
 
 config.toml keys (model.alias/engine/file are required; the rest optional):
@@ -102,14 +101,6 @@ def _rstrata(m, a, alias, api_key):
     return ' '.join(parts)
 
 
-def _seppia(m, a, alias, api_key):
-    parts = ['seppia', 'serve', f'/models/{alias}/{m["file"]}', '--ctx', str(a.get('ctx_size', DEFAULT_CTX)),
-             '--host', '0.0.0.0', '--port', '8080', '--model-id', alias]
-    parts += [shlex.quote(x) for x in a.get('extra', [])]
-    if api_key: parts += ['--api-key', api_key]
-    return ' '.join(parts)
-
-
 def render(cfg: dict, alias: str, api_key: str | None = None, cache_root: str = DEFAULT_CACHE_ROOT) -> Rendered:
     m = cfg['model']
     a = cfg.get('args', {})
@@ -124,14 +115,11 @@ def render(cfg: dict, alias: str, api_key: str | None = None, cache_root: str = 
     warnings: list[str] = []
     extras: list[str] = []
 
-    if engine in ('llama-rstrata', 'llama-seppia', 'llama-strata') and a.get('mmproj'):
+    if engine in ('llama-rstrata', 'llama-strata') and a.get('mmproj'):
         warnings.append(f'WARN: mmproj ignorado para engine {engine} (solo llama-server)')
 
     if engine == 'llama-rstrata':
         exec_line = _rstrata(m, a, model_alias, api_key)
-        extras.append(f'Volume={cache_root}/{engine}:/cache:z')
-    elif engine == 'llama-seppia':
-        exec_line = _seppia(m, a, model_alias, api_key)
         extras.append(f'Volume={cache_root}/{engine}:/cache:z')
     elif engine == 'llama-strata':
         exec_line = 'run'

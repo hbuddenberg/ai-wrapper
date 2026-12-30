@@ -2,7 +2,7 @@
 """Engine spike bench (stdlib only).  Run with:  python3 -I engine-spike/bench.py ...
 
 One method for every engine (so numbers are comparable across llama-server
-forks, RustingStrata, Strata, Seppia):
+forks, RustingStrata, Strata):
 
 * Every request is STREAMED (`stream: true`, `stream_options.include_usage`).
 * TTFT         = wall time from sending the request to the first SSE chunk that
