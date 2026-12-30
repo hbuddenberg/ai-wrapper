@@ -74,13 +74,21 @@ if [ "${1:-}" = "--set" ] || [ "${2:-}" = "--set" ]; then
     dir="$MODELS/$alias"
     [ -f "$dir/config.toml" ] || { echo "ERROR: no existe $dir/config.toml"; exit 1; }
 
+    RENDER_CFG="$dir/config.toml"
+    CFG_NEW=""
+    trap '[ -z "$CFG_NEW" ] || rm -f "$CFG_NEW"' EXIT
     cfg_engine=$(grep -oP '^engine\s*=\s*"\K[^"]+' "$dir/config.toml")
     if [ -n "$override" ]; then
         ENGINE=$(short2full "$override")
         [ -z "$ENGINE" ] && { echo "ERROR: engine inválido '$override' (usá tom/atomic/bonsai/cuda/bel/ingx/rstrata/strata)"; exit 1; }
         if [ "$ENGINE" != "$cfg_engine" ]; then
-            sed -i "s|^engine\s*=.*|engine = \"$ENGINE\"|" "$dir/config.toml"
-            echo "config.toml actualizado: $cfg_engine → $ENGINE (persistente)"
+            # Not persisted yet: edit a temp copy next to config.toml and render from it. It replaces
+            # config.toml only after a successful render (a failed render or a DEFER leaves config.toml as is).
+            CFG_NEW="$dir/config.toml.llama-switch.new"
+            cp -p "$dir/config.toml" "$CFG_NEW"
+            sed -i "s|^engine\s*=.*|engine = \"$ENGINE\"|" "$CFG_NEW"
+            RENDER_CFG=$CFG_NEW
+            PERSIST_ENGINE=$ENGINE
         fi
     else
         ENGINE=$cfg_engine
@@ -96,8 +104,15 @@ if [ "${1:-}" = "--set" ] || [ "${2:-}" = "--set" ]; then
     # Render first (Image=/Exec=/Description= + per-engine extras block from config.toml, key from
     # ~/llama-cpp/api-key) into a temp file next to the unit: a failing render leaves unit and .bak untouched.
     NEW="$UNIT.llama-switch.new"
-    render_out=$(python3 -I "$RENDER_PY" "$dir/config.toml" "$UNIT" "$alias" ~/llama-cpp/api-key "$NEW") || exit 1
+    render_out=$(python3 -I "$RENDER_PY" "$RENDER_CFG" "$UNIT" "$alias" ~/llama-cpp/api-key "$NEW") || exit 1
     eval "$render_out"   # ENGINE=<[model].engine as parsed by tomllib>
+
+    # Render succeeded: only now persist the engine override.
+    if [ -n "$CFG_NEW" ]; then
+        mv -f "$CFG_NEW" "$dir/config.toml"
+        CFG_NEW=""
+        echo "config.toml actualizado: $cfg_engine → $PERSIST_ENGINE (persistente)"
+    fi
 
     echo "switch → alias=$alias engine=$ENGINE"
     # Join the isolated network so ai-wrapper can reach the quadlet engine by name.

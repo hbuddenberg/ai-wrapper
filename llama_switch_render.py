@@ -63,7 +63,7 @@ def _env_line(key: str, value) -> str:
     return f"Environment={key}={v}"
 
 
-_STRATA_SET_WORD_RE = re.compile(r"[A-Za-z0-9_.-]+=\S*")
+_STRATA_SET_WORD_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*=\S*")
 
 
 def _check_text(name: str, value, allow_space: bool = True) -> str:
@@ -106,6 +106,7 @@ def render(cfg: dict, alias: str, api_key: str | None = None, cache_root: str = 
     a = cfg.get('args', {})
     engine = m['engine']
     model_alias = m['alias']  # required, like the pre-T7 heredoc (no folder-name fallback)
+    _check_text('[model] engine', engine, allow_space=False)  # reaches Description= (and the default Image=)
     image = m.get('image') or f'ghcr.io/hbuddenberg/{engine}:latest'
     _check_text('[model] alias', model_alias)
     _check_text('[model] file', m['file'])

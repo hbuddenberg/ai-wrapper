@@ -424,3 +424,41 @@ def test_main_refuses_flag_style_strata_extra_and_writes_nothing(tmp_path, capsy
     rc = r.main(["llama_switch_render.py", str(cfg), str(unit), "m", str(tmp_path / "nokey"), str(out)])
     assert rc == 1 and not out.exists()
     assert "'--mmap-experts'" in capsys.readouterr().err
+
+
+# --- T14 (S11 a): the KEY must start with [A-Za-z0-9_] (same rule as the wrapper) ---
+
+@pytest.mark.parametrize("bad", ["--kv=q8", "-K=v", ".x=1"])
+def test_strata_render_rejects_leading_dash_or_dot_key(bad):
+    cfg = seed("llama-strata", "", f'extra = ["kv=1", "{bad}"]')
+    with pytest.raises(ValueError, match="extra"):
+        r.render(cfg, "q4-llama-strata")
+
+
+def test_strata_render_accepts_plain_key():
+    got = r.render(seed("llama-strata", "", 'extra = ["KV=q8"]'), "q4-llama-strata")
+    assert "Environment=STRATA_SET=KV=q8" in got.extras
+
+
+# --- T14 (S11 c): [model] engine reaches Description=, so it is validated like alias/file/image ---
+
+@pytest.mark.parametrize("bad", ["llama-cuda\nExec=evil", "llama cuda", "llama-cuda\t", "a\x7fb", "a\x1bb", "a\ry"])
+def test_render_rejects_control_characters_and_whitespace_in_engine(bad):
+    with pytest.raises(ValueError, match="engine"):
+        r.render(_cfg_with(engine=bad, image="localhost/x:y"), "m")
+    with pytest.raises(ValueError, match="engine"):  # default image derives from the engine: engine reported first
+        r.render(_cfg_with(engine=bad), "m")
+
+
+def test_main_refuses_newline_engine_and_writes_nothing(tmp_path, capsys):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[model]\nalias = "m"\nengine = "llama-cuda\\nExec=evil"\nfile = "m.gguf"\n'
+                   'image = "localhost/x:y"\n[args]\nctx_size = 8192\n')
+    unit = tmp_path / "llama-engine.container"
+    unit.write_text("[Container]\nImage=x\nExec=y\n")
+    out = tmp_path / "out.container"
+    rc = r.main(["llama_switch_render.py", str(cfg), str(unit), "m", str(tmp_path / "nokey"), str(out)])
+    assert rc == 1
+    assert not out.exists() and unit.read_text() == "[Container]\nImage=x\nExec=y\n"
+    err = capsys.readouterr().err
+    assert err.startswith("ERROR: ") and "engine" in err

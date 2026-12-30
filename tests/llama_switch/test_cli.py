@@ -245,3 +245,58 @@ def test_symlinked_unit_is_written_through(home, tmp_path):
     assert run(home, "--set", "gemma").returncode == 0
     assert unit.is_symlink()
     assert "/models/gemma/" in real.read_text()
+
+
+# ---------- T14 (S11 e): an engine override is persisted only after a successful render ----------
+
+def test_failed_render_with_engine_override_leaves_config_unit_and_bak_untouched(home):
+    h, unit, _, calls = home
+    cfg = h / "models/gemma/config.toml"
+    bak = unit.parent / "llama-engine.container.bak"
+    bak.write_text("PREVIOUS BAK\n")
+    before_cfg, before_unit, before_bak = cfg.read_bytes(), unit.read_bytes(), bak.read_bytes()
+    before_tree = sorted(str(p.relative_to(h)) for p in h.rglob("*"))
+    for argv in (("gemma", "--set", "strata"), ("--set", "gemma", "strata")):  # extra = ["--jinja"] is not KEY=VALUE
+        p = run(home, *argv)
+        assert p.returncode == 1
+        assert p.stderr.startswith("ERROR: ") and "--jinja" in p.stderr
+        assert "persistente" not in p.stdout and "switch →" not in p.stdout
+        assert cfg.read_bytes() == before_cfg
+        assert unit.read_bytes() == before_unit and bak.read_bytes() == before_bak
+        assert sorted(str(x.relative_to(h)) for x in h.rglob("*")) == before_tree  # no temp copy left behind
+        assert not calls.exists()
+
+
+def test_successful_override_persists_after_render_and_keeps_file_mode(home):
+    h, unit, _, _ = home
+    cfg = h / "models/gemma/config.toml"
+    cfg.chmod(0o640)
+    p = run(home, "gemma", "--set", "rstrata")
+    assert p.returncode == 0, p.stderr
+    assert p.stdout.splitlines()[0] == "config.toml actualizado: llama-cuda → llama-rstrata (persistente)"
+    assert p.stdout.splitlines()[1] == "switch → alias=gemma engine=llama-rstrata"
+    assert cfg.read_text() == CUDA_CFG.replace('engine = "llama-cuda"', 'engine = "llama-rstrata"')
+    assert cfg.stat().st_mode & 0o777 == 0o640
+    assert sorted(x.name for x in cfg.parent.iterdir()) == ["config.toml"]
+
+
+def test_override_equal_to_current_engine_prints_no_persist_message(home):
+    h, _, _, _ = home
+    cfg = h / "models/gemma/config.toml"
+    p = run(home, "gemma", "--set", "cuda")
+    assert p.returncode == 0, p.stderr
+    assert "persistente" not in p.stdout
+    assert cfg.read_text() == CUDA_CFG
+
+
+def test_defer_with_override_does_not_persist(home, tmp_path):
+    h, unit, bin_, calls = home
+    (bin_ / "curl").write_text('#!/bin/sh\necho \'{"status":"loading"}\'\n')
+    cfg = h / "models/gemma/config.toml"
+    before_cfg, before_unit = cfg.read_bytes(), unit.read_bytes()
+    p = run(home, "gemma", "--set", "rstrata")
+    assert p.returncode == 2
+    assert "DEFER: engine ocupado (health=loading)" in p.stdout
+    assert cfg.read_bytes() == before_cfg and unit.read_bytes() == before_unit
+    assert sorted(x.name for x in cfg.parent.iterdir()) == ["config.toml"]
+    assert not calls.exists()
