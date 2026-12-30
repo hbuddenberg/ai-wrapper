@@ -297,3 +297,35 @@ def test_main_refuses_unit_without_container(tmp_path, capsys):
     assert r.main(["x", str(cfg), str(unit), "g", "", str(out)]) == 1
     assert capsys.readouterr().err == "ERROR: unit sin sección [Container]: " + str(unit) + "\n"
     assert not out.exists() and unit.read_text() == "[Unit]\nDescription=x\n"
+
+
+# --- review finding: _env_line must never split a unit line (newline / control chars) ---
+
+@pytest.mark.parametrize("value", ["a\nb", "a\rb", "tab\x00nul", "x\x1bescape"])
+def test_env_line_rejects_control_characters(value):
+    with pytest.raises(ValueError):
+        r._env_line("KEY", value)
+
+
+@pytest.mark.parametrize("key", ["", "1ABC", "A-B", "A B", "A\nB"])
+def test_env_line_rejects_invalid_keys(key):
+    with pytest.raises(ValueError):
+        r._env_line(key, "v")
+
+
+def test_env_line_still_quotes_spaces_and_tabs():
+    assert r._env_line("STRATA_SET", "a=1 b=2") == 'Environment="STRATA_SET=a=1 b=2"'
+    assert r._env_line("K", "x\ty") == 'Environment="K=x\ty"'
+
+
+def test_main_refuses_newline_env_and_writes_nothing(tmp_path, capsys):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[model]\nalias = "m"\nengine = "llama-strata"\nfile = "p.strata"\n'
+                   'env = { FAMILY = "qwen4\\ninjected=1" }\n[args]\nctx_size = 8192\n')
+    unit = tmp_path / "llama-engine.container"
+    unit.write_text("[Container]\nImage=x\nExec=y\n")
+    out = tmp_path / "out.container"
+    rc = r.main(["llama_switch_render.py", str(cfg), str(unit), "m", str(tmp_path / "nokey"), str(out)])
+    assert rc == 1
+    assert not out.exists()
+    assert "ERROR" in capsys.readouterr().err

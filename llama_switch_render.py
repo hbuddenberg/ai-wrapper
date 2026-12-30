@@ -23,6 +23,7 @@ inside [Container] between BLOCK_BEGIN / BLOCK_END; re-rendering replaces it, no
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -44,8 +45,19 @@ class Rendered:
     warnings: list[str] = field(default_factory=list)
 
 
+_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
 def _env_line(key: str, value) -> str:
+    """One quadlet Environment= line. Control characters (newline, CR, NUL, ESC...) would
+    split or corrupt the unit, so they are refused instead of written; tabs stay allowed."""
+    if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
+        raise ValueError(f"invalid environment variable name: {key!r}")
     v = str(value)
+    bad = [c for c in v if ord(c) < 0x20 and c != "\t" or ord(c) == 0x7f]
+    if bad:
+        raise ValueError(f"environment value for {key} contains control characters "
+                         f"({', '.join(repr(c) for c in sorted(set(bad)))})")
     if any(c.isspace() or c in '"\\' for c in v):
         v = v.replace("\\", "\\\\").replace('"', '\\"')
         return f'Environment="{key}={v}"'
