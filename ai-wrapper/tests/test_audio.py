@@ -36,12 +36,15 @@ def reset_audio_state(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "MODELS_DIR", tmp_path / "models")
     monkeypatch.setattr(audio, "AUDIO_ENABLED", True)
     monkeypatch.setattr(audio, "_cpu_tts_started", False)
+    monkeypatch.setattr(audio, "_cpu_tts_variant", None)
     monkeypatch.setattr(audio, "_cpu_tts_last_used", None)
     monkeypatch.setattr(audio, "_analyzer_started", False)
     monkeypatch.setattr(audio, "_analyzer_last_used", None)
     monkeypatch.setattr(audio, "_gpu_audio_container_active", False)
     monkeypatch.setattr(audio, "_f5_downloads", {})
     monkeypatch.setattr(audio, "_f5_download_tasks", {})
+    monkeypatch.setattr(audio, "_qwen_downloads", {})
+    monkeypatch.setattr(audio, "_qwen_download_tasks", {})
     monkeypatch.setattr(main, "active_alias", None)
     monkeypatch.setattr(main, "_inflight", 0)
     monkeypatch.setattr(main, "_swapping", False)
@@ -153,7 +156,11 @@ def test_voice_auto_transcribe_when_ref_text_omitted(monkeypatch):
     assert any("run" in c and audio.AUDIO_ANALYZER_CONTAINER in c for c in podman_calls)
 
 
-def test_speech_routing_cpu_vs_gpu_and_headers(monkeypatch):
+def test_speech_routing_cpu_vs_gpu_and_headers(monkeypatch, tmp_path):
+    qwen_dir = tmp_path / "models" / "qwen-tts"
+    qwen_dir.mkdir(parents=True)
+    (qwen_dir / "qwen-talker-1.7b-base-Q4_K_M.gguf").write_bytes(b"gguf")
+
     podman_calls = []
     gen_wav = _make_wav_bytes(0.2, sr=24000, channels=1)
 
@@ -458,3 +465,194 @@ def test_source_lang_auto_maps_to_none(monkeypatch):
         assert r3.status_code == 200
 
     assert seen_transcribe_langs == [None, None, "de"]
+
+
+def test_unified_catalog_qwen_and_f5(monkeypatch, tmp_path):
+    models_root = tmp_path / "models"
+    es_dir = models_root / "f5-spanish"
+    es_dir.mkdir(parents=True)
+    (es_dir / "model_1250000.safetensors").write_bytes(b"x" * 1024)
+    (es_dir / "vocab.txt").write_text("a\nb\n", encoding="utf-8")
+
+    podman_calls = []
+
+    async def fake_podman(*args, timeout=None):
+        podman_calls.append(args)
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+
+    requested_urls = []
+
+    class FakeStreamResp:
+        def __init__(self, payload: bytes):
+            self.status_code = 200
+            self._payload = payload
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aiter_bytes(self, chunk_size: int = 1024):
+            yield self._payload
+
+    class FakeDownloadClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, method, url, **kwargs):
+            requested_urls.append(url)
+            if url.endswith(audio.QWEN_TTS_TOKENIZER):
+                return FakeStreamResp(b"tok-gguf")
+            return FakeStreamResp(b"qwen-gguf" * 100)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    # Unknown engine -> 404
+    assert client.get("/v1/audio/catalog/unknown").status_code == 404
+
+    # Unified F5 catalog
+    f5_cat = client.get("/v1/audio/catalog/f5-tts")
+    assert f5_cat.status_code == 200
+    assert f5_cat.json()["engine"] == "f5-tts"
+    f5_items = {i["id"]: i for i in f5_cat.json()["items"]}
+    assert set(f5_items.keys()) == {"es", "en", "de", "fr", "ja", "ru"}
+    assert f5_items["es"]["installed"] is True
+    assert f5_items["es"]["dir"] == "f5-spanish"
+    assert f5_items["de"]["installed"] is False
+
+    # Unified Qwen catalog
+    qwen_cat = client.get("/v1/audio/catalog/qwen-tts")
+    assert qwen_cat.status_code == 200
+    assert qwen_cat.json()["engine"] == "qwen-tts"
+    qwen_items = {i["id"]: i for i in qwen_cat.json()["items"]}
+    assert set(qwen_items.keys()) == {
+        "1.7b-base-q4",
+        "1.7b-base-q8",
+        "0.6b-base-q4",
+        "1.7b-customvoice-q4",
+        "0.6b-customvoice-q4",
+        "1.7b-voicedesign-q4",
+    }
+    assert qwen_items["1.7b-base-q4"]["mode"] == "base"
+    assert qwen_items["1.7b-base-q4"]["installed"] is False
+
+    # Unknown item -> 404
+    assert client.post("/v1/audio/catalog/qwen-tts/nope/download").status_code == 404
+
+    # Download 1.7b-base-q4 -> downloads shared tokenizer + model
+    with patch.object(audio.httpx, "AsyncClient", FakeDownloadClient):
+        dl1 = client.post("/v1/audio/catalog/qwen-tts/1.7b-base-q4/download")
+        assert dl1.status_code == 202
+        assert dl1.json()["id"] == "1.7b-base-q4"
+
+        # Download 0.6b-customvoice-q4 -> skips tokenizer since already present
+        dl2 = client.post("/v1/audio/catalog/qwen-tts/0.6b-customvoice-q4/download")
+        assert dl2.status_code == 202
+
+    qwen_dir = models_root / "qwen-tts"
+    assert (qwen_dir / audio.QWEN_TTS_TOKENIZER).read_bytes() == b"tok-gguf"
+    assert (qwen_dir / "qwen-talker-1.7b-base-Q4_K_M.gguf").is_file()
+    assert (qwen_dir / "qwen-talker-0.6b-customvoice-Q4_K_M.gguf").is_file()
+    tokenizer_urls = [u for u in requested_urls if u.endswith(audio.QWEN_TTS_TOKENIZER)]
+    assert len(tokenizer_urls) == 1
+
+    # Delete 1.7b-base-q4 while CPU sidecar is running it -> stops container, removes file, keeps tokenizer
+    monkeypatch.setattr(audio, "_cpu_tts_started", True)
+    monkeypatch.setattr(audio, "_cpu_tts_variant", "1.7b-base-q4")
+    deleted = client.delete("/v1/audio/catalog/qwen-tts/1.7b-base-q4")
+    assert deleted.status_code == 200
+    assert not (qwen_dir / "qwen-talker-1.7b-base-Q4_K_M.gguf").exists()
+    assert (qwen_dir / audio.QWEN_TTS_TOKENIZER).is_file()
+    assert any("stop" in c and audio.AUDIO_CPU_CONTAINER in c for c in podman_calls)
+    assert client.delete("/v1/audio/catalog/qwen-tts/1.7b-base-q4").status_code == 404
+
+
+def test_qwen_tts_variant_selection_and_missing_400(monkeypatch, tmp_path):
+    qwen_dir = tmp_path / "models" / "qwen-tts"
+    qwen_dir.mkdir(parents=True)
+    gen_wav = _make_wav_bytes(0.1, sr=24000, channels=1)
+    podman_calls = []
+
+    async def fake_podman(*args, timeout=None):
+        podman_calls.append(args)
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        return httpx.Response(
+            200,
+            content=gen_wav,
+            headers={"X-Audio-Duration-S": "0.100", "X-Gen-Time-S": "0.020", "X-RTF": "0.200"},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "v1", "wav_b64": wav_b64, "ref_text": "hola"},
+    ).status_code == 201
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        # 1. No qwen-tts models installed -> 400
+        missing_any = client.post(
+            "/v1/audio/speech",
+            json={"model": "qwen-tts", "voice": "v1", "input": "hola"},
+        )
+        assert missing_any.status_code == 400
+        assert "No installed Qwen3-TTS model" in missing_any.json()["detail"]
+
+        # 2. Explicit variant not installed -> 400
+        (qwen_dir / "qwen-talker-0.6b-base-Q4_K_M.gguf").write_bytes(b"gguf-0.6b")
+        (qwen_dir / "qwen-talker-1.7b-customvoice-Q4_K_M.gguf").write_bytes(b"gguf-cv")
+        missing_var = client.post(
+            "/v1/audio/speech",
+            json={"model": "qwen-tts", "variant": "1.7b-base-q8", "voice": "v1", "input": "hola"},
+        )
+        assert missing_var.status_code == 400
+        assert "not installed" in missing_var.json()["detail"]
+
+        # 3. Variant omitted -> picks first installed matching mode ("base" -> 0.6b-base-q4)
+        r_auto = client.post(
+            "/v1/audio/speech",
+            json={"model": "qwen-tts", "voice": "v1", "input": "hola"},
+        )
+        assert r_auto.status_code == 200
+        cpu_runs = [c for c in podman_calls if c[0] == "run" and audio.AUDIO_CPU_CONTAINER in c]
+        assert len(cpu_runs) == 1
+        assert "MODEL_PATH=/models/qwen-tts/qwen-talker-0.6b-base-Q4_K_M.gguf" in cpu_runs[0]
+
+        # 4. Same variant again -> reuses running CPU sidecar
+        r_same = client.post(
+            "/v1/audio/speech",
+            json={"model": "qwen-tts", "variant": "0.6b-base-q4", "voice": "v1", "input": "hola"},
+        )
+        assert r_same.status_code == 200
+        cpu_runs = [c for c in podman_calls if c[0] == "run" and audio.AUDIO_CPU_CONTAINER in c]
+        assert len(cpu_runs) == 1
+
+        # 5. Different variant -> stops old container and starts new one with new MODEL_PATH
+        r_diff = client.post(
+            "/v1/audio/speech",
+            json={"model": "qwen-tts", "variant": "1.7b-customvoice-q4", "voice": "v1", "input": "hola"},
+        )
+        assert r_diff.status_code == 200
+        cpu_runs = [c for c in podman_calls if c[0] == "run" and audio.AUDIO_CPU_CONTAINER in c]
+        assert len(cpu_runs) == 2
+        assert "MODEL_PATH=/models/qwen-tts/qwen-talker-1.7b-customvoice-Q4_K_M.gguf" in cpu_runs[1]
+        assert any("stop" in c and audio.AUDIO_CPU_CONTAINER in c for c in podman_calls)

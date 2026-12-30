@@ -106,6 +106,53 @@ F5_LANGUAGE_MAP: dict[str, str] = {
     "ru": "f5-ru",
 }
 
+QWEN_TTS_REPO = "Serveurperso/Qwen3-TTS-GGUF"
+QWEN_TTS_TOKENIZER = "qwen-tokenizer-12hz-Q8_0.gguf"
+QWEN_MODEL_CATALOG: dict[str, dict[str, str]] = {
+    "1.7b-base-q4": {
+        "id": "1.7b-base-q4",
+        "label": "1.7B Base (Q4_K_M · Clone)",
+        "mode": "base",
+        "repo": QWEN_TTS_REPO,
+        "filename": "qwen-talker-1.7b-base-Q4_K_M.gguf",
+    },
+    "1.7b-base-q8": {
+        "id": "1.7b-base-q8",
+        "label": "1.7B Base (Q8_0 · Clone HQ)",
+        "mode": "base",
+        "repo": QWEN_TTS_REPO,
+        "filename": "qwen-talker-1.7b-base-Q8_0.gguf",
+    },
+    "0.6b-base-q4": {
+        "id": "0.6b-base-q4",
+        "label": "0.6B Base (Q4_K_M · Fast CPU)",
+        "mode": "base",
+        "repo": QWEN_TTS_REPO,
+        "filename": "qwen-talker-0.6b-base-Q4_K_M.gguf",
+    },
+    "1.7b-customvoice-q4": {
+        "id": "1.7b-customvoice-q4",
+        "label": "1.7B CustomVoice (Q4_K_M · Presets)",
+        "mode": "customvoice",
+        "repo": QWEN_TTS_REPO,
+        "filename": "qwen-talker-1.7b-customvoice-Q4_K_M.gguf",
+    },
+    "0.6b-customvoice-q4": {
+        "id": "0.6b-customvoice-q4",
+        "label": "0.6B CustomVoice (Q4_K_M · Fast Presets)",
+        "mode": "customvoice",
+        "repo": QWEN_TTS_REPO,
+        "filename": "qwen-talker-0.6b-customvoice-Q4_K_M.gguf",
+    },
+    "1.7b-voicedesign-q4": {
+        "id": "1.7b-voicedesign-q4",
+        "label": "1.7B VoiceDesign (Q4_K_M · Text Prompt)",
+        "mode": "voicedesign",
+        "repo": QWEN_TTS_REPO,
+        "filename": "qwen-talker-1.7b-voicedesign-Q4_K_M.gguf",
+    },
+}
+
 AUDIO_MODELS = ("qwen-tts", "f5-tts", "f5-spanish", "f5-en", "f5-de", "f5-fr", "f5-ja", "f5-ru")
 _VOICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -145,6 +192,7 @@ AUDIO_LOAD_TIMEOUT_S: float = _env_number("AUDIO_LOAD_TIMEOUT_S", 180.0)
 AUDIO_REQUEST_TIMEOUT_S: float = _env_number("AUDIO_REQUEST_TIMEOUT_S", 300.0)
 
 _cpu_tts_started: bool = False
+_cpu_tts_variant: str | None = None
 _cpu_tts_last_used: float | None = None
 _cpu_tts_lock = asyncio.Lock()
 
@@ -156,6 +204,9 @@ _gpu_audio_container_active: bool = False
 
 _f5_downloads: dict[str, dict[str, Any]] = {}
 _f5_download_tasks: dict[str, asyncio.Task[None]] = {}
+_qwen_downloads: dict[str, dict[str, Any]] = {}
+_qwen_download_tasks: dict[str, asyncio.Task[None]] = {}
+_qwen_tokenizer_lock = asyncio.Lock()
 
 # Bound at registration time to main module so tests patching main.* work seamlessly.
 _host: Any = None
@@ -236,6 +287,57 @@ def _dir_size_mb(pack_dir: Path) -> float:
     return round(total / (1024.0 * 1024.0), 1)
 
 
+def _file_size_mb(path: Path) -> float:
+    if not path.is_file():
+        return 0.0
+    try:
+        return round(path.stat().st_size / (1024.0 * 1024.0), 1)
+    except OSError:
+        return 0.0
+
+
+def _qwen_models_dir() -> Path:
+    return _models_root() / "qwen-tts"
+
+
+def _is_qwen_model_installed(entry: dict[str, str]) -> bool:
+    return (_qwen_models_dir() / entry["filename"]).is_file()
+
+
+def _resolve_qwen_variant(variant: str | None, mode: str) -> tuple[str, dict[str, str]]:
+    """Resolve an installed Qwen3-TTS variant by explicit id or first installed matching mode."""
+    if variant is not None and variant.strip():
+        key = variant.strip().lower()
+        entry = QWEN_MODEL_CATALOG.get(key)
+        if entry is None:
+            raise HTTPException(
+                400,
+                f"Unknown qwen-tts variant {variant!r}; available: {list(QWEN_MODEL_CATALOG)}",
+            )
+        if not _is_qwen_model_installed(entry):
+            raise HTTPException(
+                400,
+                f"Qwen3-TTS variant {key!r} is not installed; "
+                f"download it via POST /v1/audio/catalog/qwen-tts/{key}/download",
+            )
+        return key, entry
+
+    norm_mode = (mode or "base").strip().lower()
+    if norm_mode not in ("base", "customvoice", "voicedesign"):
+        raise HTTPException(
+            400,
+            f"Unsupported qwen-tts mode {mode!r}; expected 'base', 'customvoice', or 'voicedesign'",
+        )
+    for key, entry in QWEN_MODEL_CATALOG.items():
+        if entry["mode"] == norm_mode and _is_qwen_model_installed(entry):
+            return key, entry
+    raise HTTPException(
+        400,
+        f"No installed Qwen3-TTS model for mode {norm_mode!r}; "
+        "download one via POST /v1/audio/catalog/qwen-tts/<id>/download",
+    )
+
+
 async def _stream_hf_file(client: httpx.AsyncClient, repo: str, remote_path: str, dest: Path) -> None:
     """Download a single file from HuggingFace into dest via a .part temp file."""
     url = f"https://huggingface.co/{repo}/resolve/main/{remote_path}"
@@ -282,6 +384,32 @@ async def _download_f5_pack(lang: str) -> None:
         _f5_downloads[lang] = {"downloading": False, "error": str(exc)}
     finally:
         _f5_download_tasks.pop(lang, None)
+
+
+async def _download_qwen_model(item_id: str) -> None:
+    """Background task to download a Qwen3-TTS GGUF model and shared tokenizer."""
+    entry = QWEN_MODEL_CATALOG[item_id]
+    qwen_dir = _qwen_models_dir()
+    tokenizer_path = qwen_dir / QWEN_TTS_TOKENIZER
+    model_path = qwen_dir / entry["filename"]
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=15.0),
+        ) as client:
+            async with _qwen_tokenizer_lock:
+                if not tokenizer_path.is_file():
+                    await _stream_hf_file(client, entry["repo"], QWEN_TTS_TOKENIZER, tokenizer_path)
+            await _stream_hf_file(client, entry["repo"], entry["filename"], model_path)
+        _qwen_downloads[item_id] = {"downloading": False, "error": None}
+    except asyncio.CancelledError:
+        _qwen_downloads[item_id] = {"downloading": False, "error": "Download cancelled"}
+        raise
+    except Exception as exc:
+        log.warning("Qwen3-TTS download failed for %s: %s", item_id, exc)
+        _qwen_downloads[item_id] = {"downloading": False, "error": str(exc)}
+    finally:
+        _qwen_download_tasks.pop(item_id, None)
 
 
 async def _unload_gpu_if_loaded(alias: str) -> None:
@@ -513,38 +641,74 @@ async def _wait_container_health(container: str, label: str) -> None:
     raise HTTPException(503, f"{label} did not become ready within {AUDIO_LOAD_TIMEOUT_S:.0f}s")
 
 
-async def _start_audio_container(container: str, image: str, *, gpu: bool, label: str) -> None:
+async def _start_audio_container(
+    container: str,
+    image: str,
+    *,
+    gpu: bool,
+    label: str,
+    env: dict[str, str] | None = None,
+) -> None:
     await _host._podman_exec("rm", "--ignore", "-f", container, timeout=_host.PODMAN_TIMEOUT_S)
     args = ["run", "-d", "--name", container, "--network", _host.ENGINE_NETWORK]
     if gpu:
         args += ["--device", "nvidia.com/gpu=all", "--security-opt", "label=disable"]
     args += _memory_limit_args()
     models_host = _host.MODELS_HOST_DIR or "/models"
-    args += ["-v", f"{models_host}:/models:ro,z", image]
+    args += ["-v", f"{models_host}:/models:ro,z"]
+    if env:
+        for k, v in env.items():
+            args += ["-e", f"{k}={v}"]
+    args.append(image)
     rc, _out, err = await _host._podman_exec(*args, timeout=_host.PODMAN_TIMEOUT_S * 4)
     if rc != 0:
         raise HTTPException(503, f"{label} failed to start: {err.strip()[:300]}")
     await _wait_container_health(container, label)
 
 
-async def _ensure_cpu_tts_sidecar(image: str) -> None:
-    global _cpu_tts_started, _cpu_tts_last_used
+async def _ensure_cpu_tts_sidecar(
+    image: str,
+    *,
+    variant: str | None = None,
+    env: dict[str, str] | None = None,
+) -> None:
+    global _cpu_tts_started, _cpu_tts_variant, _cpu_tts_last_used
     now = asyncio.get_running_loop().time()
-    if _cpu_tts_started:
+    if _cpu_tts_started and _cpu_tts_variant == variant:
         _cpu_tts_last_used = now
         return
     async with _cpu_tts_lock:
-        if _cpu_tts_started:
+        if _cpu_tts_started and _cpu_tts_variant == variant:
             _cpu_tts_last_used = now
             return
+        if _cpu_tts_started:
+            await _stop_container(AUDIO_CPU_CONTAINER)
+            _cpu_tts_started = False
+            _cpu_tts_variant = None
         await _start_audio_container(
             AUDIO_CPU_CONTAINER,
             image,
             gpu=False,
             label="CPU audio sidecar",
+            env=env,
         )
         _cpu_tts_started = True
+        _cpu_tts_variant = variant
         _cpu_tts_last_used = asyncio.get_running_loop().time()
+
+
+async def _stop_cpu_tts_if_variant(variant: str) -> None:
+    """Stop the CPU TTS sidecar if it is currently running the given variant."""
+    global _cpu_tts_started, _cpu_tts_variant, _cpu_tts_last_used
+    if not _cpu_tts_started or _cpu_tts_variant != variant:
+        return
+    async with _cpu_tts_lock:
+        if not _cpu_tts_started or _cpu_tts_variant != variant:
+            return
+        await _stop_container(AUDIO_CPU_CONTAINER)
+        _cpu_tts_started = False
+        _cpu_tts_variant = None
+        _cpu_tts_last_used = None
 
 
 async def _ensure_analyzer_sidecar() -> None:
@@ -585,7 +749,7 @@ async def stop_gpu_container() -> None:
 
 async def stop_idle_sidecars() -> list[str]:
     """Stop idle CPU TTS and audio-analyzer sidecars after AUDIO_IDLE_UNLOAD_S."""
-    global _cpu_tts_started, _cpu_tts_last_used, _analyzer_started, _analyzer_last_used
+    global _cpu_tts_started, _cpu_tts_variant, _cpu_tts_last_used, _analyzer_started, _analyzer_last_used
     stopped: list[str] = []
     if AUDIO_IDLE_UNLOAD_S <= 0:
         return stopped
@@ -598,6 +762,7 @@ async def stop_idle_sidecars() -> list[str]:
         except Exception as exc:
             log.warning("Failed to stop idle CPU audio sidecar: %s", exc)
         _cpu_tts_started = False
+        _cpu_tts_variant = None
         _cpu_tts_last_used = None
         stopped.append(AUDIO_CPU_CONTAINER)
 
@@ -616,13 +781,14 @@ async def stop_idle_sidecars() -> list[str]:
 
 async def cleanup_containers() -> None:
     """Best-effort removal of all audio containers on startup/shutdown."""
-    global _cpu_tts_started, _cpu_tts_last_used, _analyzer_started, _analyzer_last_used, _gpu_audio_container_active
+    global _cpu_tts_started, _cpu_tts_variant, _cpu_tts_last_used, _analyzer_started, _analyzer_last_used, _gpu_audio_container_active
     for name in (AUDIO_GPU_CONTAINER, AUDIO_CPU_CONTAINER, AUDIO_ANALYZER_CONTAINER):
         try:
             await _host._podman_exec("rm", "--ignore", "-f", name, timeout=_host.PODMAN_TIMEOUT_S)
         except Exception as exc:
             log.warning("Cleanup of %s failed: %s", name, exc)
     _cpu_tts_started = False
+    _cpu_tts_variant = None
     _cpu_tts_last_used = None
     _analyzer_started = False
     _analyzer_last_used = None
@@ -699,6 +865,8 @@ class SpeechRequest(BaseModel):
     input: str = Field(..., min_length=1)
     device: str = AUDIO_DEVICE
     language: str = "es"
+    variant: str | None = None
+    mode: str = "base"
     nfe_step: int = Field(default=32, ge=1, le=128)
     speed: float = Field(default=1.0, gt=0.1, le=3.0)
     cross_fade_duration: float = Field(default=0.15, ge=0.0, le=2.0)
@@ -907,12 +1075,16 @@ def build_router(host: Any) -> APIRouter:
             "speed": req.speed,
             "cross_fade_duration": req.cross_fade_duration,
         }
+        qwen_variant: str | None = None
+        container_env: dict[str, str] | None = None
         if target_model == "qwen-tts":
+            qwen_variant, qwen_entry = _resolve_qwen_variant(req.variant, req.mode)
+            container_env = {"MODEL_PATH": f"/models/qwen-tts/{qwen_entry['filename']}"}
             payload["language"] = req.language
 
         t0 = time.perf_counter()
         if target_device == "gpu":
-            alias = f"audio:{target_model}"
+            alias = f"audio:qwen-tts:{qwen_variant}" if qwen_variant else f"audio:{target_model}"
 
             async def _start_gpu() -> None:
                 global _gpu_audio_container_active
@@ -921,6 +1093,7 @@ def build_router(host: Any) -> APIRouter:
                     image,
                     gpu=True,
                     label=f"GPU audio engine ({target_model})",
+                    env=container_env,
                 )
                 _gpu_audio_container_active = True
 
@@ -938,7 +1111,7 @@ def build_router(host: Any) -> APIRouter:
             finally:
                 await _host.release_engine()
         else:
-            await _ensure_cpu_tts_sidecar(image)
+            await _ensure_cpu_tts_sidecar(image, variant=qwen_variant, env=container_env)
             try:
                 async with httpx.AsyncClient(
                     timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)
@@ -1082,5 +1255,150 @@ def build_router(host: Any) -> APIRouter:
         shutil.rmtree(pack_dir)
         _f5_downloads.pop(key, None)
         return {"status": "deleted", "lang": key, "dir": entry["dir"]}
+
+    @router.get("/catalog/{engine}")
+    async def list_catalog(engine: str, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        eng = engine.strip().lower()
+        if eng == "f5-tts":
+            root = _models_root()
+            items: list[dict[str, Any]] = []
+            for entry in F5_MODEL_CATALOG.values():
+                lang = entry["lang"]
+                pack_dir = root / entry["dir"]
+                installed = _is_f5_pack_installed(pack_dir, entry)
+                dl_state = _f5_downloads.get(lang, {})
+                items.append(
+                    {
+                        "id": lang,
+                        "label": entry["label"],
+                        "repo": entry["repo"],
+                        "dir": entry["dir"],
+                        "installed": installed,
+                        "size_mb": _dir_size_mb(pack_dir) if installed else 0.0,
+                        "downloading": bool(dl_state.get("downloading", False)),
+                        "error": dl_state.get("error"),
+                    }
+                )
+            return {"engine": eng, "items": items}
+        if eng == "qwen-tts":
+            qwen_dir = _qwen_models_dir()
+            items = []
+            for entry in QWEN_MODEL_CATALOG.values():
+                item_id = entry["id"]
+                model_path = qwen_dir / entry["filename"]
+                installed = _is_qwen_model_installed(entry)
+                dl_state = _qwen_downloads.get(item_id, {})
+                items.append(
+                    {
+                        "id": item_id,
+                        "label": entry["label"],
+                        "mode": entry["mode"],
+                        "repo": entry["repo"],
+                        "filename": entry["filename"],
+                        "installed": installed,
+                        "size_mb": _file_size_mb(model_path) if installed else 0.0,
+                        "downloading": bool(dl_state.get("downloading", False)),
+                        "error": dl_state.get("error"),
+                    }
+                )
+            return {"engine": eng, "items": items}
+        raise HTTPException(404, f"Unknown audio engine catalog: {engine!r}")
+
+    @router.post("/catalog/{engine}/{item_id}/download")
+    async def download_catalog_item(engine: str, item_id: str, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        eng = engine.strip().lower()
+        key = item_id.strip().lower()
+        if eng == "f5-tts":
+            entry = F5_MODEL_CATALOG.get(key)
+            if entry is None:
+                raise HTTPException(404, f"Unknown F5 language pack: {item_id!r}")
+            dl_state = _f5_downloads.get(key, {})
+            if not dl_state.get("downloading"):
+                _f5_downloads[key] = {"downloading": True, "error": None}
+                _f5_download_tasks[key] = asyncio.create_task(_download_f5_pack(key))
+            return JSONResponse(
+                {
+                    "status": "downloading",
+                    "engine": eng,
+                    "id": key,
+                    "dir": entry["dir"],
+                    "repo": entry["repo"],
+                    "downloading": True,
+                    "error": _f5_downloads[key].get("error"),
+                },
+                status_code=202,
+            )
+        if eng == "qwen-tts":
+            entry = QWEN_MODEL_CATALOG.get(key)
+            if entry is None:
+                raise HTTPException(404, f"Unknown Qwen3-TTS model: {item_id!r}")
+            dl_state = _qwen_downloads.get(key, {})
+            if not dl_state.get("downloading"):
+                _qwen_downloads[key] = {"downloading": True, "error": None}
+                _qwen_download_tasks[key] = asyncio.create_task(_download_qwen_model(key))
+            return JSONResponse(
+                {
+                    "status": "downloading",
+                    "engine": eng,
+                    "id": key,
+                    "filename": entry["filename"],
+                    "repo": entry["repo"],
+                    "downloading": True,
+                    "error": _qwen_downloads[key].get("error"),
+                },
+                status_code=202,
+            )
+        raise HTTPException(404, f"Unknown audio engine catalog: {engine!r}")
+
+    @router.delete("/catalog/{engine}/{item_id}")
+    async def delete_catalog_item(engine: str, item_id: str, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        eng = engine.strip().lower()
+        key = item_id.strip().lower()
+        if eng == "f5-tts":
+            entry = F5_MODEL_CATALOG.get(key)
+            if entry is None:
+                raise HTTPException(404, f"Unknown F5 language pack: {item_id!r}")
+            task = _f5_download_tasks.pop(key, None)
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            await _unload_gpu_if_loaded(f"audio:{entry['dir']}")
+            pack_dir = _models_root() / entry["dir"]
+            if not pack_dir.exists():
+                _f5_downloads.pop(key, None)
+                raise HTTPException(404, f"F5 language pack {key!r} is not installed")
+            shutil.rmtree(pack_dir)
+            _f5_downloads.pop(key, None)
+            return {"status": "deleted", "engine": eng, "id": key, "dir": entry["dir"]}
+        if eng == "qwen-tts":
+            entry = QWEN_MODEL_CATALOG.get(key)
+            if entry is None:
+                raise HTTPException(404, f"Unknown Qwen3-TTS model: {item_id!r}")
+            task = _qwen_download_tasks.pop(key, None)
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            await _unload_gpu_if_loaded(f"audio:qwen-tts:{key}")
+            await _stop_cpu_tts_if_variant(key)
+            model_path = _qwen_models_dir() / entry["filename"]
+            if not model_path.is_file():
+                _qwen_downloads.pop(key, None)
+                raise HTTPException(404, f"Qwen3-TTS model {key!r} is not installed")
+            model_path.unlink()
+            _qwen_downloads.pop(key, None)
+            return {"status": "deleted", "engine": eng, "id": key, "filename": entry["filename"]}
+        raise HTTPException(404, f"Unknown audio engine catalog: {engine!r}")
 
     return router
