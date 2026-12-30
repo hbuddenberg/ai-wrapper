@@ -324,6 +324,34 @@ def compare(req: CompareRequest) -> CompareResponse:
     )
 
 
+CLIP_PAD_TOLERANCE_S = 0.25
+
+
+def _snap_clip_duration(clip_bytes: bytes, requested_duration_s: float) -> bytes:
+    """Trim or zero-pad the decoded clip so its length matches the requested window exactly.
+
+    ffmpeg frame granularity (and resampling to 24 kHz) leaves clips a few
+    milliseconds short of the requested duration, e.g. 14.99 s instead of 15.00 s.
+    Shortfalls within CLIP_PAD_TOLERANCE_S are padded with silence; source audio
+    that genuinely ends earlier keeps its real length instead of fabricated silence.
+    """
+    data, sr = sf.read(io.BytesIO(clip_bytes), dtype="float32", always_2d=True)
+    target_frames = int(round(float(requested_duration_s) * sr))
+    if target_frames <= 0 or data.shape[0] == target_frames:
+        return clip_bytes
+    if data.shape[0] > target_frames:
+        data = data[:target_frames]
+    else:
+        shortfall_s = (target_frames - data.shape[0]) / float(sr)
+        if shortfall_s > CLIP_PAD_TOLERANCE_S:
+            return clip_bytes
+        pad = np.zeros((target_frames - data.shape[0], data.shape[1]), dtype="float32")
+        data = np.concatenate([data, pad], axis=0)
+    out = io.BytesIO()
+    sf.write(out, data, sr, format="WAV", subtype="PCM_16")
+    return out.getvalue()
+
+
 @app.post("/extract-youtube", response_model=ExtractYouTubeResponse)
 def extract_youtube(req: ExtractYouTubeRequest) -> ExtractYouTubeResponse:
     """Download audio from a YouTube URL with yt-dlp and extract a 24kHz mono WAV clip."""
@@ -394,7 +422,7 @@ def extract_youtube(req: ExtractYouTubeRequest) -> ExtractYouTubeResponse:
             err = ff_proc.stderr.decode("utf-8", errors="replace").strip()
             raise HTTPException(status_code=502, detail=f"ffmpeg failed: {err[:300]}")
 
-        clip_bytes = clip_path.read_bytes()
+        clip_bytes = _snap_clip_duration(clip_path.read_bytes(), duration_s)
         info = sf.info(io.BytesIO(clip_bytes))
         return ExtractYouTubeResponse(
             wav_b64=base64.b64encode(clip_bytes).decode("ascii"),
