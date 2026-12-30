@@ -218,6 +218,62 @@ AUDIO_DEVICE: str = os.getenv("AUDIO_DEVICE", "auto")
 QWEN_TTS_IMAGE: str = os.getenv("QWEN_TTS_IMAGE", "localhost/qwen-tts:cpu")
 F5_TTS_IMAGE: str = os.getenv("F5_TTS_IMAGE", "localhost/f5-tts:gpu")
 AUDIO_ANALYZER_IMAGE: str = os.getenv("AUDIO_ANALYZER_IMAGE", "localhost/audio-analyzer:cpu")
+CHATTERBOX_IMAGE: str = os.getenv("CHATTERBOX_IMAGE", "localhost/chatterbox:gpu")
+FISH_TTS_IMAGE: str = os.getenv("FISH_TTS_IMAGE", "localhost/fish-tts:gpu")
+COSYVOICE_IMAGE: str = os.getenv("COSYVOICE_IMAGE", "localhost/cosyvoice:gpu")
+
+# Declarative engine/capability registry (Local TTS Studio provider pattern).
+# Insertion order is the stable response order of GET /v1/audio/engines.
+# Only qwen-tts and f5-tts are wired for synthesis; the rest get adapters in W3.
+AUDIO_ENGINE_PROFILES: dict[str, dict[str, Any]] = {
+    "qwen-tts": {
+        "label": "Qwen3-TTS",
+        "device": "cpu",
+        "capabilities": frozenset({"custom_voice", "voice_design", "voice_clone"}),
+        "image": QWEN_TTS_IMAGE,
+        "variants": tuple(QWEN_MODEL_CATALOG),
+        "notes": None,
+    },
+    "f5-tts": {
+        "label": "F5-TTS",
+        "device": "gpu",
+        "capabilities": frozenset({"voice_clone"}),
+        "image": F5_TTS_IMAGE,
+        "languages": tuple(sorted(F5_LANGUAGE_MAP)),
+        "notes": None,
+    },
+    "chatterbox": {
+        "label": "Chatterbox Multilingual",
+        "device": "gpu",
+        "capabilities": frozenset({"voice_clone"}),
+        "image": CHATTERBOX_IMAGE,
+        "notes": None,
+    },
+    "fish-openaudio": {
+        "label": "Fish Audio / OpenAudio",
+        "device": "gpu",
+        "capabilities": frozenset({"voice_clone"}),
+        "image": FISH_TTS_IMAGE,
+        "notes": "Requires >=24 GB VRAM (does not fit the 12 GB RTX 3060)",
+    },
+    "cosyvoice": {
+        "label": "CosyVoice 3",
+        "device": "gpu",
+        "capabilities": frozenset({"voice_clone"}),
+        "image": COSYVOICE_IMAGE,
+        "notes": None,
+    },
+}
+
+# Request `mode` values (legacy qwen-tts names and capability names) -> capability.
+_MODE_TO_CAPABILITY: dict[str, str] = {
+    "base": "voice_clone",
+    "customvoice": "custom_voice",
+    "voicedesign": "voice_design",
+    "voice_clone": "voice_clone",
+    "custom_voice": "custom_voice",
+    "voice_design": "voice_design",
+}
 VOICES_DIR: Path = Path(os.getenv("VOICES_DIR", "~/voices")).expanduser()
 AUDIO_IDLE_UNLOAD_S: float = _env_number("AUDIO_IDLE_UNLOAD_S", 900.0)
 AUDIO_URL_MAX_BYTES: int = int(_env_number("AUDIO_URL_MAX_BYTES", 25 * 1024 * 1024))
@@ -240,6 +296,10 @@ _f5_download_tasks: dict[str, asyncio.Task[None]] = {}
 _qwen_downloads: dict[str, dict[str, Any]] = {}
 _qwen_download_tasks: dict[str, asyncio.Task[None]] = {}
 _qwen_tokenizer_lock = asyncio.Lock()
+
+# Per-engine synthesis locks: concurrent GPU requests for one engine queue here
+# instead of racing the audio-gpu container / VRAM swap.
+_engine_locks: dict[str, asyncio.Lock] = {}
 
 # Bound at registration time to main module so tests patching main.* work seamlessly.
 _host: Any = None
@@ -1027,6 +1087,64 @@ def _image_for_model(model: str) -> str:
     return QWEN_TTS_IMAGE if model == "qwen-tts" else F5_TTS_IMAGE
 
 
+def _engine_for_model(model: str) -> str | None:
+    """Map a request model name to its engine id in AUDIO_ENGINE_PROFILES."""
+    if model in AUDIO_ENGINE_PROFILES:
+        return model
+    if model.startswith("f5-") and model in AUDIO_MODELS:
+        return "f5-tts"
+    return None
+
+
+def _validate_engine_mode(engine: str, mode: str) -> None:
+    """Reject a request mode the engine's capabilities do not cover (400)."""
+    profile = AUDIO_ENGINE_PROFILES[engine]
+    caps = profile["capabilities"]
+    capability = _MODE_TO_CAPABILITY.get((mode or "base").strip().lower())
+    if capability in caps:
+        return
+    raise HTTPException(
+        400,
+        f"Engine {engine!r} ({profile['label']}) does not support mode {mode!r}; "
+        f"allowed modes: {sorted(caps)} ('base' is accepted for voice_clone)",
+    )
+
+
+def _engine_lock(engine: str) -> asyncio.Lock:
+    lock = _engine_locks.get(engine)
+    if lock is None:
+        lock = _engine_locks[engine] = asyncio.Lock()
+    return lock
+
+
+def _engine_installed(engine: str) -> bool:
+    if engine == "qwen-tts":
+        return any(_is_qwen_model_installed(e) for e in QWEN_MODEL_CATALOG.values())
+    if engine == "f5-tts":
+        root = _models_root()
+        return any(_is_f5_pack_installed(root / e["dir"], e) for e in F5_MODEL_CATALOG.values())
+    return False
+
+
+def _engine_summaries() -> list[dict[str, Any]]:
+    engines: list[dict[str, Any]] = []
+    for engine_id, profile in AUDIO_ENGINE_PROFILES.items():
+        caps = sorted(profile["capabilities"])
+        engines.append(
+            {
+                "id": engine_id,
+                "label": profile["label"],
+                "device": profile["device"],
+                "capabilities": caps,
+                "modes": list(caps),
+                "installed": _engine_installed(engine_id),
+                "image": profile["image"],
+                "notes": profile.get("notes"),
+            }
+        )
+    return engines
+
+
 class VoiceCreateRequest(BaseModel):
     name: str = ""
     voice_id: str | None = None
@@ -1108,6 +1226,12 @@ def build_router(host: Any) -> APIRouter:
             "analyzer_running": _analyzer_started,
             "models": list(AUDIO_MODELS),
         }
+
+    @router.get("/engines")
+    async def list_engines(request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        return {"engines": _engine_summaries()}
 
     @router.get("/voices")
     async def list_voices(request: Request):
@@ -1301,6 +1425,10 @@ def build_router(host: Any) -> APIRouter:
         cross_fade_duration: float = 0.15,
     ) -> dict[str, Any]:
         global _gpu_audio_container_active, _cpu_tts_started, _cpu_tts_last_used
+        engine_id = _engine_for_model(model)
+        # qwen-tts keeps its own mode validation in _resolve_qwen_variant.
+        if engine_id is not None and engine_id != "qwen-tts":
+            _validate_engine_mode(engine_id, mode)
         if model not in AUDIO_MODELS:
             raise HTTPException(400, f"Unsupported audio model {model!r}; available: {list(AUDIO_MODELS)}")
 
@@ -1392,19 +1520,20 @@ def build_router(host: Any) -> APIRouter:
                 )
                 _gpu_audio_container_active = True
 
-            await _host.acquire_audio_gpu(alias, _start_gpu)
-            try:
-                async with httpx.AsyncClient(
-                    timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)
-                ) as client:
-                    r = await client.post(
-                        f"http://{AUDIO_GPU_CONTAINER}:{AUDIO_PORT}/v1/audio/speech",
-                        json=payload,
-                    )
-            except httpx.HTTPError as exc:
-                raise HTTPException(503, f"GPU audio engine unreachable: {exc}") from exc
-            finally:
-                await _host.release_engine()
+            async with _engine_lock(engine_id or target_model):
+                await _host.acquire_audio_gpu(alias, _start_gpu)
+                try:
+                    async with httpx.AsyncClient(
+                        timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)
+                    ) as client:
+                        r = await client.post(
+                            f"http://{AUDIO_GPU_CONTAINER}:{AUDIO_PORT}/v1/audio/speech",
+                            json=payload,
+                        )
+                except httpx.HTTPError as exc:
+                    raise HTTPException(503, f"GPU audio engine unreachable: {exc}") from exc
+                finally:
+                    await _host.release_engine()
         else:
             await _ensure_cpu_tts_sidecar(image, variant=qwen_variant, env=container_env)
             try:

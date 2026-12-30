@@ -45,6 +45,7 @@ def reset_audio_state(tmp_path, monkeypatch):
     monkeypatch.setattr(audio, "_f5_download_tasks", {})
     monkeypatch.setattr(audio, "_qwen_downloads", {})
     monkeypatch.setattr(audio, "_qwen_download_tasks", {})
+    monkeypatch.setattr(audio, "_engine_locks", {})
     monkeypatch.setattr(main, "active_alias", None)
     monkeypatch.setattr(main, "_inflight", 0)
     monkeypatch.setattr(main, "_swapping", False)
@@ -1238,3 +1239,159 @@ def test_qwen_max_new_tokens_is_bounded():
     assert audio._qwen_max_new_tokens("Hola.") == 267
     assert audio._qwen_max_new_tokens("x" * 4000) == 2048
     assert audio._qwen_max_new_tokens("") == 256
+
+
+def test_audio_engines_endpoint_lists_profiles_and_requires_auth(monkeypatch, tmp_path):
+    qwen_dir = tmp_path / "models" / "qwen-tts"
+    qwen_dir.mkdir(parents=True)
+    (qwen_dir / "qwen-talker-1.7b-base-Q4_K_M.gguf").write_bytes(b"gguf")
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    r = client.get("/v1/audio/engines")
+    assert r.status_code == 200
+    engines = r.json()["engines"]
+    assert [e["id"] for e in engines] == ["qwen-tts", "f5-tts", "chatterbox", "fish-openaudio", "cosyvoice"]
+    by_id = {e["id"]: e for e in engines}
+    for e in engines:
+        assert sorted(e) == ["capabilities", "device", "id", "image", "installed", "label", "modes", "notes"]
+        assert e["modes"] == sorted(e["capabilities"])
+        assert e["capabilities"] == sorted(e["capabilities"])
+    assert by_id["qwen-tts"]["capabilities"] == ["custom_voice", "voice_clone", "voice_design"]
+    assert by_id["qwen-tts"]["label"] == "Qwen3-TTS"
+    assert by_id["qwen-tts"]["device"] == "cpu"
+    assert by_id["qwen-tts"]["image"] == audio.QWEN_TTS_IMAGE
+    assert by_id["qwen-tts"]["installed"] is True
+    assert by_id["f5-tts"]["capabilities"] == ["voice_clone"]
+    assert by_id["f5-tts"]["device"] == "gpu"
+    assert by_id["f5-tts"]["image"] == audio.F5_TTS_IMAGE
+    assert by_id["f5-tts"]["installed"] is False
+    assert by_id["chatterbox"]["label"] == "Chatterbox Multilingual"
+    assert by_id["chatterbox"]["image"] == audio.CHATTERBOX_IMAGE
+    assert by_id["fish-openaudio"]["label"] == "Fish Audio / OpenAudio"
+    assert "24 GB" in by_id["fish-openaudio"]["notes"]
+    assert by_id["cosyvoice"]["label"] == "CosyVoice 3"
+    for eid in ("chatterbox", "fish-openaudio", "cosyvoice"):
+        assert by_id[eid]["capabilities"] == ["voice_clone"]
+        assert by_id[eid]["device"] == "gpu"
+        assert by_id[eid]["installed"] is False
+
+    # Deterministic: same response twice
+    assert client.get("/v1/audio/engines").json() == r.json()
+
+    monkeypatch.setattr(audio, "AUDIO_ENABLED", False)
+    assert client.get("/v1/audio/engines").status_code == 503
+    monkeypatch.setattr(audio, "AUDIO_ENABLED", True)
+
+    monkeypatch.setattr(main, "ALLOW_ANONYMOUS", False)
+    monkeypatch.setattr(main, "API_KEY", "secret-key")
+    assert client.get("/v1/audio/engines").status_code == 401
+    ok = client.get("/v1/audio/engines", headers={"Authorization": "Bearer secret-key"})
+    assert ok.status_code == 200
+    assert "secret-key" not in ok.text
+
+
+def test_speech_rejects_mode_unsupported_by_engine(monkeypatch):
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "mode-v", "wav_b64": wav_b64, "ref_text": "hola"},
+    ).status_code == 201
+
+    for model in ("f5-tts", "f5-spanish"):
+        r = client.post(
+            "/v1/audio/speech",
+            json={"model": model, "voice": "mode-v", "input": "hola", "mode": "customvoice"},
+        )
+        assert r.status_code == 400
+        detail = r.json()["detail"]
+        assert "'f5-tts'" in detail
+        assert "voice_clone" in detail
+
+    r = client.post(
+        "/v1/audio/speech",
+        json={"model": "chatterbox", "voice": "mode-v", "input": "hola", "mode": "voicedesign"},
+    )
+    assert r.status_code == 400
+    detail = r.json()["detail"]
+    assert "'chatterbox'" in detail
+    assert "voice_clone" in detail
+
+
+def test_qwen_tts_mode_validation_unchanged(monkeypatch, tmp_path):
+    client = TestClient(main.app, raise_server_exceptions=False)
+    bogus = client.post(
+        "/v1/audio/speech",
+        json={"model": "qwen-tts", "voice": "vivian", "input": "hola", "mode": "bogus"},
+    )
+    assert bogus.status_code == 400
+    assert "Unsupported qwen-tts mode 'bogus'" in bogus.json()["detail"]
+
+    for mode in ("base", "customvoice", "voicedesign"):
+        r = client.post(
+            "/v1/audio/speech",
+            json={"model": "qwen-tts", "voice": "vivian", "input": "hola", "mode": mode},
+        )
+        assert r.status_code == 400
+        assert f"No installed Qwen3-TTS model for mode {mode!r}" in r.json()["detail"]
+
+
+def test_concurrent_f5_gpu_requests_are_serialized(monkeypatch, tmp_path):
+    import asyncio
+
+    es_dir = tmp_path / "models" / "f5-spanish"
+    es_dir.mkdir(parents=True)
+    (es_dir / "model_1200000.safetensors").write_bytes(b"ckpt")
+    (es_dir / "vocab.txt").write_text("a\n", encoding="utf-8")
+
+    gen_wav = _make_wav_bytes(0.1, sr=24000, channels=1)
+    state = {"current": 0, "max": 0, "calls": 0}
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        assert url.endswith("/v1/audio/speech")
+        state["current"] += 1
+        state["calls"] += 1
+        state["max"] = max(state["max"], state["current"])
+        await asyncio.sleep(0.05)
+        state["current"] -= 1
+        return httpx.Response(
+            200,
+            content=gen_wav,
+            headers={"X-Audio-Duration-S": "0.100", "X-Gen-Time-S": "0.020", "X-RTF": "0.200"},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert TestClient(main.app, raise_server_exceptions=False).post(
+        "/v1/audio/voices",
+        json={"voice_id": "lock-v", "wav_b64": wav_b64, "ref_text": "hola"},
+    ).status_code == 201
+
+    real_async_client = httpx.AsyncClient
+
+    async def run_pair():
+        transport = httpx.ASGITransport(app=main.app)
+        async with real_async_client(transport=transport, base_url="http://test") as ac:
+            with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+                body = {"model": "f5-tts", "language": "es", "voice": "lock-v", "input": "hola"}
+                return await asyncio.gather(
+                    ac.post("/v1/audio/speech", json=body),
+                    ac.post("/v1/audio/speech", json=body),
+                )
+
+    responses = asyncio.run(run_pair())
+    assert [r.status_code for r in responses] == [200, 200]
+    for r in responses:
+        assert r.headers["x-audio-model"] == "f5-spanish"
+        assert r.headers["x-audio-device"] == "gpu"
+        assert r.headers["x-rtf"] == "0.200"
+    assert state["calls"] == 2
+    assert state["max"] == 1
+    assert main._inflight == 0
