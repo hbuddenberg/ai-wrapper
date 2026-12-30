@@ -1232,3 +1232,9 @@ def test_qwen_tts_rejects_gpu_device(monkeypatch):
     )
     assert r.status_code == 400
     assert "CPU only" in r.json()["detail"]
+
+
+def test_qwen_max_new_tokens_is_bounded():
+    assert audio._qwen_max_new_tokens("Hola.") == 267
+    assert audio._qwen_max_new_tokens("x" * 4000) == 2048
+    assert audio._qwen_max_new_tokens("") == 256

@@ -126,6 +126,13 @@ QWEN_LANGUAGE_NAMES: dict[str, str] = {
 }
 
 
+def _qwen_max_new_tokens(text: str) -> int:
+    """Bound qwen-tts codec frames (12 Hz) so a bad reference cannot loop for minutes."""
+    chars = len((text or "").strip())
+    estimate = int(chars * 2.2) + 256
+    return max(256, min(2048, estimate))
+
+
 def _qwen_language_name(lang: str | None) -> str:
     """Map an ISO language code (or full name) to the codec table name qwen-tts expects."""
     raw = (lang or "auto").strip().lower()
@@ -1341,6 +1348,7 @@ def build_router(host: Any) -> APIRouter:
         if target_model == "qwen-tts":
             payload["response_format"] = "wav"
             payload["language"] = _qwen_language_name(language)
+            payload["max_new_tokens"] = _qwen_max_new_tokens(text)
             payload.pop("nfe_step", None)
             payload.pop("cross_fade_duration", None)
             if qwen_entry is not None and qwen_entry["mode"] in ("customvoice", "voicedesign"):
