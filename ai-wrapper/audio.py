@@ -1,0 +1,773 @@
+"""Audio subsystem for ai-wrapper: voice cloning, TTS routing, transcription, and comparison.
+
+Manages:
+- Voice reference storage under VOICES_DIR/<voice_id>/ (ref.wav 24kHz mono + meta.json)
+- GPU TTS container (f5-tts) sharing exclusive GPU access via main's _guard/_swapping/stop_engine
+- CPU TTS sidecar (qwen-tts) and CPU audio-analyzer sidecar with idle unload
+- SSRF-guarded URL fetching for reference audio
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from email.parser import BytesParser
+from email.policy import default as email_policy
+import io
+import json
+import logging
+import os
+import re
+import shutil
+import struct
+import time
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+import uuid
+import wave
+from pathlib import Path
+
+import httpx
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field
+
+log = logging.getLogger("ai-wrapper.audio")
+
+TARGET_SAMPLE_RATE = 24000
+AUDIO_PORT = 8080
+AUDIO_GPU_CONTAINER = "audio-gpu"
+AUDIO_CPU_CONTAINER = "audio-cpu"
+AUDIO_ANALYZER_CONTAINER = "audio-analyzer"
+AUDIO_MODELS = ("qwen-tts", "f5-spanish", "f5-en")
+_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "on", "true", "yes")
+
+
+def _env_number(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        log.warning("%s=%r is not a valid number; using default %s", name, raw, default)
+        return default
+    if val < 0:
+        log.warning("%s=%r must be >= 0; using default %s", name, raw, default)
+        return default
+    return val
+
+
+AUDIO_ENABLED: bool = _env_bool("AUDIO_ENABLED", True)
+AUDIO_DEFAULT_MODEL: str = os.getenv("AUDIO_DEFAULT_MODEL", "f5-spanish")
+AUDIO_DEVICE: str = os.getenv("AUDIO_DEVICE", "auto")
+QWEN_TTS_IMAGE: str = os.getenv("QWEN_TTS_IMAGE", "localhost/qwen-tts:cpu")
+F5_TTS_IMAGE: str = os.getenv("F5_TTS_IMAGE", "localhost/f5-tts:gpu")
+AUDIO_ANALYZER_IMAGE: str = os.getenv("AUDIO_ANALYZER_IMAGE", "localhost/audio-analyzer:cpu")
+VOICES_DIR: Path = Path(os.getenv("VOICES_DIR", "~/voices")).expanduser()
+AUDIO_IDLE_UNLOAD_S: float = _env_number("AUDIO_IDLE_UNLOAD_S", 900.0)
+AUDIO_URL_MAX_BYTES: int = int(_env_number("AUDIO_URL_MAX_BYTES", 25 * 1024 * 1024))
+AUDIO_LOAD_TIMEOUT_S: float = _env_number("AUDIO_LOAD_TIMEOUT_S", 180.0)
+AUDIO_REQUEST_TIMEOUT_S: float = _env_number("AUDIO_REQUEST_TIMEOUT_S", 300.0)
+
+_cpu_tts_started: bool = False
+_cpu_tts_last_used: float | None = None
+_cpu_tts_lock = asyncio.Lock()
+
+_analyzer_started: bool = False
+_analyzer_last_used: float | None = None
+_analyzer_lock = asyncio.Lock()
+
+_gpu_audio_container_active: bool = False
+
+# Bound at registration time to main module so tests patching main.* work seamlessly.
+_host: Any = None
+
+
+def _is_enabled() -> bool:
+    if not AUDIO_ENABLED:
+        return False
+    raw = os.getenv("AUDIO_ENABLED")
+    if raw is not None and raw.strip().lower() in ("0", "off", "false", "no"):
+        return False
+    return True
+
+
+def _require_enabled() -> None:
+    if not _is_enabled():
+        raise HTTPException(503, "Audio subsystem is disabled (AUDIO_ENABLED=off)")
+
+
+def _voices_root() -> Path:
+    return VOICES_DIR
+
+
+def _validate_voice_id(voice_id: str) -> str:
+    if not voice_id or not _VOICE_ID_RE.match(voice_id) or ".." in voice_id:
+        raise HTTPException(400, f"Invalid voice_id: {voice_id!r}")
+    return voice_id
+
+
+def _slugify_voice_id(name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).strip("-._")
+    if slug and _VOICE_ID_RE.match(slug):
+        return slug[:64]
+    return f"voice-{uuid.uuid4().hex[:8]}"
+
+
+def _normalize_wav_24k_mono(raw_bytes: bytes) -> tuple[bytes, float]:
+    """Validate PCM WAV bytes and normalize to 24 kHz 16-bit mono WAV."""
+    if not raw_bytes:
+        raise HTTPException(400, "Empty audio payload")
+    try:
+        with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            nframes = wf.getnframes()
+            comptype = wf.getcomptype()
+            frames = wf.readframes(nframes)
+    except (wave.Error, EOFError) as exc:
+        raise HTTPException(400, f"Audio must be a valid PCM WAV: {exc}") from exc
+
+    if comptype != "NONE":
+        raise HTTPException(400, f"Unsupported WAV compression {comptype!r}; expected PCM")
+    if nchannels < 1 or framerate <= 0 or nframes <= 0:
+        raise HTTPException(400, "Audio WAV has no samples")
+    if sampwidth not in (1, 2, 3, 4):
+        raise HTTPException(400, f"Unsupported WAV sample width: {sampwidth * 8}-bit")
+
+    samples = _pcm_bytes_to_floats(frames, sampwidth)
+    if nchannels > 1:
+        mono = [
+            sum(samples[i : i + nchannels]) / nchannels
+            for i in range(0, len(samples) - nchannels + 1, nchannels)
+        ]
+    else:
+        mono = samples
+
+    if framerate != TARGET_SAMPLE_RATE:
+        mono = _resample_linear(mono, framerate, TARGET_SAMPLE_RATE)
+
+    pcm16 = bytearray()
+    for s in mono:
+        clamped = max(-1.0, min(1.0, s))
+        pcm16.extend(struct.pack("<h", int(round(clamped * 32767.0))))
+
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(TARGET_SAMPLE_RATE)
+        wf.writeframes(bytes(pcm16))
+
+    duration_s = round(len(mono) / float(TARGET_SAMPLE_RATE), 3)
+    return out.getvalue(), duration_s
+
+
+def _pcm_bytes_to_floats(frames: bytes, sampwidth: int) -> list[float]:
+    if sampwidth == 1:
+        return [(b - 128) / 128.0 for b in frames]
+    if sampwidth == 2:
+        count = len(frames) // 2
+        return [v / 32768.0 for v in struct.unpack(f"<{count}h", frames[: count * 2])]
+    if sampwidth == 3:
+        out = []
+        for i in range(0, len(frames) - 2, 3):
+            b0, b1, b2 = frames[i], frames[i + 1], frames[i + 2]
+            val = b0 | (b1 << 8) | (b2 << 16)
+            if val & 0x800000:
+                val -= 0x1000000
+            out.append(val / 8388608.0)
+        return out
+    count = len(frames) // 4
+    return [v / 2147483648.0 for v in struct.unpack(f"<{count}i", frames[: count * 4])]
+
+
+def _resample_linear(samples: list[float], src_sr: int, dst_sr: int) -> list[float]:
+    if not samples or src_sr == dst_sr:
+        return samples
+    out_len = max(1, int(round(len(samples) * dst_sr / float(src_sr))))
+    if len(samples) == 1:
+        return [samples[0]] * out_len
+    ratio = (len(samples) - 1) / float(max(1, out_len - 1))
+    out: list[float] = []
+    for i in range(out_len):
+        pos = i * ratio
+        idx = int(pos)
+        frac = pos - idx
+        if idx + 1 < len(samples):
+            out.append(samples[idx] * (1.0 - frac) + samples[idx + 1] * frac)
+        else:
+            out.append(samples[idx])
+    return out
+
+
+def _wav_duration_s(wav_bytes: bytes) -> float:
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            sr = wf.getframerate()
+            return (wf.getnframes() / float(sr)) if sr > 0 else 0.0
+    except (wave.Error, EOFError):
+        return 0.0
+
+
+async def _check_audio_url(url: str) -> str:
+    """Validate an http(s) audio URL against SSRF using main's DNS/IP guards."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError as exc:
+        raise HTTPException(400, f"malformed audio URL: {url[:80]!r}") from exc
+    if parts.scheme.lower() not in ("http", "https") or not host:
+        raise HTTPException(400, f"audio URL must be http(s): {url[:80]!r}")
+    if _host.VISION_ALLOW_PRIVATE_URLS:
+        return url
+    try:
+        addrs = await _host._host_addrs(host)
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise HTTPException(400, f"audio URL host does not resolve: {host!r}") from exc
+    if not addrs or any(_host._ip_is_private(a) for a in addrs):
+        raise HTTPException(
+            400,
+            f"audio URL points to a private/loopback address ({parts.hostname!r}); "
+            "refused (set VISION_ALLOW_PRIVATE_URLS=on to allow internal services)",
+        )
+    return url
+
+
+async def _fetch_audio_url(url: str) -> bytes:
+    """Download an http(s) audio file (<= AUDIO_URL_MAX_BYTES, max 3 redirects)."""
+    cur = url
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _host.VISION_URL_TOTAL_DEADLINE_S
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(_host.VISION_URL_TIMEOUT_S),
+            follow_redirects=False,
+        ) as client:
+            for _hop in range(4):
+                await _check_audio_url(cur)
+                async with client.stream(
+                    "GET",
+                    cur,
+                    headers={"User-Agent": _host.VISION_USER_AGENT, "Accept": "audio/*,*/*"},
+                ) as r:
+                    if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+                        nxt = urljoin(cur, r.headers["location"])
+                        if urlsplit(cur).scheme.lower() == "https" and urlsplit(nxt).scheme.lower() != "https":
+                            raise HTTPException(400, "audio URL redirected from https to http; refused")
+                        cur = nxt
+                        continue
+                    if r.status_code != 200:
+                        raise HTTPException(502, f"audio URL returned HTTP {r.status_code}")
+                    buf = bytearray()
+                    async for chunk in r.aiter_bytes():
+                        buf.extend(chunk)
+                        if len(buf) > AUDIO_URL_MAX_BYTES:
+                            raise HTTPException(
+                                400,
+                                f"audio too large (> {AUDIO_URL_MAX_BYTES // (1024 * 1024)} MiB)",
+                            )
+                        if loop.time() > deadline:
+                            raise HTTPException(
+                                504,
+                                f"audio URL download took longer than {_host.VISION_URL_TOTAL_DEADLINE_S:.0f}s",
+                            )
+                    return bytes(buf)
+            raise HTTPException(400, "audio URL redirected too many times")
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"could not download audio URL: {exc}") from exc
+
+
+def _memory_limit_args() -> list[str]:
+    total = _host._host_mem_total_mib()
+    reserve = _host.ENGINE_RAM_RESERVE_MB
+    if total and reserve > 0 and total > reserve:
+        return ["--memory", f"{total - reserve}m"]
+    return []
+
+
+async def _wait_container_health(container: str, label: str) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + AUDIO_LOAD_TIMEOUT_S
+    async with httpx.AsyncClient() as client:
+        while True:
+            try:
+                r = await client.get(f"http://{container}:{AUDIO_PORT}/health", timeout=2.0)
+                if r.status_code == 200:
+                    return
+            except httpx.HTTPError:
+                pass
+            if loop.time() > deadline:
+                break
+            await asyncio.sleep(0.2)
+    await _host._podman_exec("rm", "--ignore", "-f", container, timeout=_host.PODMAN_TIMEOUT_S)
+    raise HTTPException(503, f"{label} did not become ready within {AUDIO_LOAD_TIMEOUT_S:.0f}s")
+
+
+async def _start_audio_container(container: str, image: str, *, gpu: bool, label: str) -> None:
+    await _host._podman_exec("rm", "--ignore", "-f", container, timeout=_host.PODMAN_TIMEOUT_S)
+    args = ["run", "-d", "--name", container, "--network", _host.ENGINE_NETWORK]
+    if gpu:
+        args += ["--device", "nvidia.com/gpu=all", "--security-opt", "label=disable"]
+    args += _memory_limit_args()
+    models_host = _host.MODELS_HOST_DIR or "/models"
+    args += ["-v", f"{models_host}:/models:ro,z", image]
+    rc, _out, err = await _host._podman_exec(*args, timeout=_host.PODMAN_TIMEOUT_S * 4)
+    if rc != 0:
+        raise HTTPException(503, f"{label} failed to start: {err.strip()[:300]}")
+    await _wait_container_health(container, label)
+
+
+async def _ensure_cpu_tts_sidecar(image: str) -> None:
+    global _cpu_tts_started, _cpu_tts_last_used
+    now = asyncio.get_running_loop().time()
+    if _cpu_tts_started:
+        _cpu_tts_last_used = now
+        return
+    async with _cpu_tts_lock:
+        if _cpu_tts_started:
+            _cpu_tts_last_used = now
+            return
+        await _start_audio_container(
+            AUDIO_CPU_CONTAINER,
+            image,
+            gpu=False,
+            label="CPU audio sidecar",
+        )
+        _cpu_tts_started = True
+        _cpu_tts_last_used = asyncio.get_running_loop().time()
+
+
+async def _ensure_analyzer_sidecar() -> None:
+    global _analyzer_started, _analyzer_last_used
+    now = asyncio.get_running_loop().time()
+    if _analyzer_started:
+        _analyzer_last_used = now
+        return
+    async with _analyzer_lock:
+        if _analyzer_started:
+            _analyzer_last_used = now
+            return
+        await _start_audio_container(
+            AUDIO_ANALYZER_CONTAINER,
+            AUDIO_ANALYZER_IMAGE,
+            gpu=False,
+            label="Audio analyzer sidecar",
+        )
+        _analyzer_started = True
+        _analyzer_last_used = asyncio.get_running_loop().time()
+
+
+async def _stop_container(container: str) -> None:
+    await _host._podman_exec("stop", "--ignore", "-t", "2", container, timeout=_host.PODMAN_TIMEOUT_S)
+    await _host._podman_exec("rm", "--ignore", "-f", container, timeout=_host.PODMAN_TIMEOUT_S)
+
+
+async def stop_gpu_container() -> None:
+    """Stop the GPU audio container if it was started (called from main.stop_engine)."""
+    global _gpu_audio_container_active
+    if not _gpu_audio_container_active:
+        return
+    try:
+        await _stop_container(AUDIO_GPU_CONTAINER)
+    finally:
+        _gpu_audio_container_active = False
+
+
+async def stop_idle_sidecars() -> list[str]:
+    """Stop idle CPU TTS and audio-analyzer sidecars after AUDIO_IDLE_UNLOAD_S."""
+    global _cpu_tts_started, _cpu_tts_last_used, _analyzer_started, _analyzer_last_used
+    stopped: list[str] = []
+    if AUDIO_IDLE_UNLOAD_S <= 0:
+        return stopped
+    now = asyncio.get_running_loop().time()
+
+    if _cpu_tts_started and _cpu_tts_last_used is not None and now - _cpu_tts_last_used >= AUDIO_IDLE_UNLOAD_S:
+        log.info("CPU audio sidecar idle for %.0f s; stopping", now - _cpu_tts_last_used)
+        try:
+            await _stop_container(AUDIO_CPU_CONTAINER)
+        except Exception as exc:
+            log.warning("Failed to stop idle CPU audio sidecar: %s", exc)
+        _cpu_tts_started = False
+        _cpu_tts_last_used = None
+        stopped.append(AUDIO_CPU_CONTAINER)
+
+    if _analyzer_started and _analyzer_last_used is not None and now - _analyzer_last_used >= AUDIO_IDLE_UNLOAD_S:
+        log.info("Audio analyzer sidecar idle for %.0f s; stopping", now - _analyzer_last_used)
+        try:
+            await _stop_container(AUDIO_ANALYZER_CONTAINER)
+        except Exception as exc:
+            log.warning("Failed to stop idle audio analyzer sidecar: %s", exc)
+        _analyzer_started = False
+        _analyzer_last_used = None
+        stopped.append(AUDIO_ANALYZER_CONTAINER)
+
+    return stopped
+
+
+async def cleanup_containers() -> None:
+    """Best-effort removal of all audio containers on startup/shutdown."""
+    global _cpu_tts_started, _cpu_tts_last_used, _analyzer_started, _analyzer_last_used, _gpu_audio_container_active
+    for name in (AUDIO_GPU_CONTAINER, AUDIO_CPU_CONTAINER, AUDIO_ANALYZER_CONTAINER):
+        try:
+            await _host._podman_exec("rm", "--ignore", "-f", name, timeout=_host.PODMAN_TIMEOUT_S)
+        except Exception as exc:
+            log.warning("Cleanup of %s failed: %s", name, exc)
+    _cpu_tts_started = False
+    _cpu_tts_last_used = None
+    _analyzer_started = False
+    _analyzer_last_used = None
+    _gpu_audio_container_active = False
+
+
+def _load_voice(voice_id: str) -> tuple[dict, bytes]:
+    _validate_voice_id(voice_id)
+    vdir = _voices_root() / voice_id
+    wav_path = vdir / "ref.wav"
+    meta_path = vdir / "meta.json"
+    if not wav_path.is_file() or not meta_path.is_file():
+        raise HTTPException(404, f"Voice {voice_id!r} not found")
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        wav_bytes = wav_path.read_bytes()
+    except OSError as exc:
+        raise HTTPException(500, f"Failed to read voice {voice_id!r}: {exc}") from exc
+    return meta, wav_bytes
+
+
+async def _call_analyzer(path: str, payload: dict) -> dict:
+    global _analyzer_started, _analyzer_last_used
+    await _ensure_analyzer_sidecar()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)) as client:
+            r = await client.post(f"http://{AUDIO_ANALYZER_CONTAINER}:{AUDIO_PORT}{path}", json=payload)
+        _analyzer_last_used = asyncio.get_running_loop().time()
+    except httpx.HTTPError as exc:
+        _analyzer_started = False
+        raise HTTPException(503, f"Audio analyzer sidecar unreachable: {exc}") from exc
+    if r.status_code >= 400:
+        raise HTTPException(r.status_code, r.text[:300])
+    return r.json()
+
+
+def _parse_multipart_voice(content_type: str, body: bytes) -> tuple[bytes, dict[str, str]]:
+    """Parse multipart/form-data using stdlib email.parser (avoids python-multipart dependency)."""
+    raw_msg = b"Content-Type: " + content_type.encode("latin-1") + b"\r\nMIME-Version: 1.0\r\n\r\n" + body
+    msg = BytesParser(policy=email_policy).parsebytes(raw_msg)
+    if not msg.is_multipart():
+        raise HTTPException(400, "Invalid multipart/form-data payload")
+    fields: dict[str, str] = {}
+    file_bytes: bytes | None = None
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        payload = part.get_payload(decode=True) or b""
+        if name == "file" or part.get_filename():
+            file_bytes = payload
+        else:
+            fields[name] = payload.decode("utf-8", errors="replace")
+    if file_bytes is None:
+        raise HTTPException(400, "Multipart upload must include a 'file' field")
+    return file_bytes, fields
+
+
+def _resolve_device(model: str, device: str) -> str:
+    if device == "auto":
+        return "cpu" if model == "qwen-tts" else "gpu"
+    if device in ("cpu", "gpu"):
+        return device
+    raise HTTPException(400, f"Invalid device {device!r}; expected 'auto', 'cpu', or 'gpu'")
+
+
+def _image_for_model(model: str) -> str:
+    return QWEN_TTS_IMAGE if model == "qwen-tts" else F5_TTS_IMAGE
+
+
+class SpeechRequest(BaseModel):
+    model: str = AUDIO_DEFAULT_MODEL
+    voice: str = Field(..., min_length=1)
+    input: str = Field(..., min_length=1)
+    device: str = AUDIO_DEVICE
+    language: str = "es"
+    nfe_step: int = Field(default=32, ge=1, le=128)
+    speed: float = Field(default=1.0, gt=0.1, le=3.0)
+    cross_fade_duration: float = Field(default=0.15, ge=0.0, le=2.0)
+    analyze: bool = False
+
+
+class TranscribeRequest(BaseModel):
+    wav_b64: str | None = None
+    voice: str | None = None
+    language: str | None = None
+
+
+class CompareRequest(BaseModel):
+    ref_wav_b64: str | None = None
+    voice: str | None = None
+    gen_wav_b64: str = Field(..., min_length=1)
+    expected_text: str | None = None
+
+
+def build_router(host: Any) -> APIRouter:
+    """Create the /v1/audio/* APIRouter bound to main's shared helpers."""
+    global _host
+    _host = host
+    router = APIRouter(prefix="/v1/audio", tags=["audio"])
+
+    @router.get("/status")
+    async def audio_status(request: Request):
+        _host.check_auth(request)
+        active = _host.active_alias
+        active_gpu_model = active.removeprefix("audio:") if isinstance(active, str) and active.startswith("audio:") else None
+        return {
+            "enabled": _is_enabled(),
+            "default_model": AUDIO_DEFAULT_MODEL,
+            "default_device": AUDIO_DEVICE,
+            "active_gpu_model": active_gpu_model,
+            "active_gpu_container": AUDIO_GPU_CONTAINER if _gpu_audio_container_active else None,
+            "cpu_tts_running": _cpu_tts_started,
+            "analyzer_running": _analyzer_started,
+            "models": list(AUDIO_MODELS),
+        }
+
+    @router.get("/voices")
+    async def list_voices(request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        root = _voices_root()
+        voices: list[dict] = []
+        if root.is_dir():
+            for entry in sorted(root.iterdir(), key=lambda p: p.name):
+                meta_path = entry / "meta.json"
+                if entry.is_dir() and meta_path.is_file():
+                    try:
+                        voices.append(json.loads(meta_path.read_text(encoding="utf-8")))
+                    except (OSError, json.JSONDecodeError):
+                        continue
+        return {"voices": voices}
+
+    @router.post("/voices")
+    async def create_voice(request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        ctype = (request.headers.get("content-type") or "").lower()
+        if "multipart/form-data" in ctype:
+            raw_audio, fields = _parse_multipart_voice(request.headers["content-type"], await request.body())
+            name = fields.get("name", "")
+            voice_id = fields.get("voice_id") or _slugify_voice_id(name or "voice")
+            ref_text = fields.get("ref_text") or ""
+            language = fields.get("language") or None
+        else:
+            try:
+                body = await request.json()
+            except Exception as exc:
+                raise HTTPException(400, f"Invalid JSON body: {exc}") from exc
+            if not isinstance(body, dict):
+                raise HTTPException(400, "Request body must be a JSON object")
+            name = str(body.get("name") or "")
+            voice_id = str(body.get("voice_id") or _slugify_voice_id(name or "voice"))
+            ref_text = str(body.get("ref_text") or "")
+            language = body.get("language")
+            if body.get("url"):
+                raw_audio = await _fetch_audio_url(str(body["url"]))
+            elif body.get("wav_b64"):
+                try:
+                    raw_audio = base64.b64decode(str(body["wav_b64"]), validate=True)
+                except Exception as exc:
+                    raise HTTPException(400, f"Invalid base64 wav_b64: {exc}") from exc
+            else:
+                raise HTTPException(400, "Provide 'wav_b64', 'url', or multipart 'file'")
+
+        _validate_voice_id(voice_id)
+        norm_wav, duration_s = _normalize_wav_24k_mono(raw_audio)
+
+        if not ref_text.strip():
+            tr = await _call_analyzer(
+                "/transcribe",
+                {"wav_b64": base64.b64encode(norm_wav).decode("ascii"), "language": language},
+            )
+            ref_text = str(tr.get("text") or "").strip()
+            if not language:
+                language = tr.get("language")
+
+        vdir = _voices_root() / voice_id
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / "ref.wav").write_bytes(norm_wav)
+        meta = {
+            "voice_id": voice_id,
+            "name": name or voice_id,
+            "ref_text": ref_text,
+            "language": language,
+            "duration_s": duration_s,
+            "created_at": int(time.time()),
+        }
+        (vdir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return JSONResponse(meta, status_code=201)
+
+    @router.get("/voices/{voice_id}/audio")
+    async def get_voice_audio(voice_id: str, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        _meta, wav_bytes = _load_voice(voice_id)
+        return Response(content=wav_bytes, media_type="audio/wav")
+
+    @router.delete("/voices/{voice_id}")
+    async def delete_voice(voice_id: str, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        _validate_voice_id(voice_id)
+        vdir = _voices_root() / voice_id
+        if not vdir.is_dir():
+            raise HTTPException(404, f"Voice {voice_id!r} not found")
+        shutil.rmtree(vdir)
+        return {"status": "deleted", "voice_id": voice_id}
+
+    @router.post("/transcribe")
+    async def transcribe(req: TranscribeRequest, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        wav_b64 = req.wav_b64
+        if not wav_b64 and req.voice:
+            _meta, wav_bytes = _load_voice(req.voice)
+            wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+        if not wav_b64:
+            raise HTTPException(400, "Provide 'wav_b64' or 'voice'")
+        return await _call_analyzer("/transcribe", {"wav_b64": wav_b64, "language": req.language})
+
+    @router.post("/compare")
+    async def compare(req: CompareRequest, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        ref_b64 = req.ref_wav_b64
+        if not ref_b64 and req.voice:
+            _meta, wav_bytes = _load_voice(req.voice)
+            ref_b64 = base64.b64encode(wav_bytes).decode("ascii")
+        if not ref_b64:
+            raise HTTPException(400, "Provide 'ref_wav_b64' or 'voice'")
+        return await _call_analyzer(
+            "/compare",
+            {"ref_wav_b64": ref_b64, "gen_wav_b64": req.gen_wav_b64, "expected_text": req.expected_text},
+        )
+
+    @router.post("/speech")
+    async def speech(req: SpeechRequest, request: Request):
+        global _gpu_audio_container_active, _cpu_tts_started, _cpu_tts_last_used
+        _host.check_auth(request)
+        _require_enabled()
+
+        if req.model not in AUDIO_MODELS:
+            raise HTTPException(400, f"Unsupported audio model {req.model!r}; available: {list(AUDIO_MODELS)}")
+        target_device = _resolve_device(req.model, req.device)
+        meta, ref_wav_bytes = _load_voice(req.voice)
+        ref_wav_b64 = base64.b64encode(ref_wav_bytes).decode("ascii")
+        ref_text = str(meta.get("ref_text") or "")
+
+        image = _image_for_model(req.model)
+        payload: dict[str, Any] = {
+            "model": req.model,
+            "input": req.input,
+            "ref_wav_b64": ref_wav_b64,
+            "ref_text": ref_text,
+            "nfe_step": req.nfe_step,
+            "speed": req.speed,
+            "cross_fade_duration": req.cross_fade_duration,
+        }
+        if req.model == "qwen-tts":
+            payload["language"] = req.language
+
+        t0 = time.perf_counter()
+        if target_device == "gpu":
+            alias = f"audio:{req.model}"
+
+            async def _start_gpu() -> None:
+                global _gpu_audio_container_active
+                await _start_audio_container(
+                    AUDIO_GPU_CONTAINER,
+                    image,
+                    gpu=True,
+                    label=f"GPU audio engine ({req.model})",
+                )
+                _gpu_audio_container_active = True
+
+            await _host.acquire_audio_gpu(alias, _start_gpu)
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)
+                ) as client:
+                    r = await client.post(
+                        f"http://{AUDIO_GPU_CONTAINER}:{AUDIO_PORT}/v1/audio/speech",
+                        json=payload,
+                    )
+            except httpx.HTTPError as exc:
+                raise HTTPException(503, f"GPU audio engine unreachable: {exc}") from exc
+            finally:
+                await _host.release_engine()
+        else:
+            await _ensure_cpu_tts_sidecar(image)
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)
+                ) as client:
+                    r = await client.post(
+                        f"http://{AUDIO_CPU_CONTAINER}:{AUDIO_PORT}/v1/audio/speech",
+                        json=payload,
+                    )
+                _cpu_tts_last_used = asyncio.get_running_loop().time()
+            except httpx.HTTPError as exc:
+                _cpu_tts_started = False
+                raise HTTPException(503, f"CPU audio sidecar unreachable: {exc}") from exc
+
+        if r.status_code >= 400:
+            raise HTTPException(r.status_code, r.text[:300])
+
+        gen_time_s = time.perf_counter() - t0
+        wav_bytes = r.content
+        duration_s = float(r.headers.get("X-Audio-Duration-S") or _wav_duration_s(wav_bytes))
+        upstream_gen = r.headers.get("X-Gen-Time-S")
+        if upstream_gen is not None:
+            try:
+                gen_time_s = float(upstream_gen)
+            except ValueError:
+                pass
+        rtf = (gen_time_s / duration_s) if duration_s > 0 else 0.0
+        upstream_rtf = r.headers.get("X-RTF")
+        if upstream_rtf is not None:
+            try:
+                rtf = float(upstream_rtf)
+            except ValueError:
+                pass
+
+        headers = {
+            "X-Audio-Duration-S": f"{duration_s:.3f}",
+            "X-Gen-Time-S": f"{gen_time_s:.3f}",
+            "X-RTF": f"{rtf:.3f}",
+            "X-Audio-Model": req.model,
+            "X-Audio-Device": target_device,
+        }
+
+        if req.analyze:
+            metrics = await _call_analyzer(
+                "/compare",
+                {
+                    "ref_wav_b64": ref_wav_b64,
+                    "gen_wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
+                    "expected_text": req.input,
+                },
+            )
+            headers["X-Audio-Metrics"] = json.dumps(metrics)
+
+        return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
+
+    return router

@@ -89,6 +89,14 @@ upstream. Requests that fit behave exactly as before.
 | `GET /v1/status` | Bearer | Active model and engine |
 | `GET /v1/models` | Bearer | List discovered model aliases |
 | `POST /v1/chat/completions` | Bearer | OpenAI-compatible inference (streaming + non-streaming) |
+| `GET /v1/audio/status` | Bearer | Audio subsystem status, active GPU/CPU containers, and available models |
+| `GET /v1/audio/voices` | Bearer | List saved voice cloning references |
+| `POST /v1/audio/voices` | Bearer | Create a voice reference (JSON `wav_b64`/`url` or multipart `file`; auto-transcribes if `ref_text` omitted) |
+| `GET /v1/audio/voices/{voice_id}/audio` | Bearer | Download a voice reference as 24 kHz mono WAV |
+| `DELETE /v1/audio/voices/{voice_id}` | Bearer | Delete a saved voice reference |
+| `POST /v1/audio/speech` | Bearer | Synthesize speech (`qwen-tts` on CPU sidecar or `f5-spanish`/`f5-en` on GPU swap) |
+| `POST /v1/audio/transcribe` | Bearer | Transcribe audio using the `audio-analyzer` CPU sidecar |
+| `POST /v1/audio/compare` | Bearer | Compare reference and generated audio (F0, speaker similarity, optional WER) |
 
 ## Environment variables
 
@@ -105,6 +113,15 @@ upstream. Requests that fit behave exactly as before.
 | `ENGINE_RAM_RESERVE_MB` | No | `1024` | RAM kept for other host processes: the engine container runs with `--memory (host MemTotal − reserve)`; `0` disables the cap |
 | `ENGINE_VRAM_RESERVE_MB` | No | `128` | After load, free VRAM is measured (nvidia-smi via CDI); a model that leaves less is stopped and the swap answers 503 naming free/reserve MiB; `0` disables the check |
 | `ENGINE_IDLE_UNLOAD_S` | No | `3600` | An engine that served no request for this long is stopped by the maintenance loop, freeing its VRAM and RAM; `0` disables it |
+| `AUDIO_ENABLED` | No | `on` | Enable `/v1/audio/*` endpoints (`off` returns 503) |
+| `AUDIO_DEFAULT_MODEL` | No | `f5-spanish` | Default TTS model for `POST /v1/audio/speech` |
+| `AUDIO_DEVICE` | No | `auto` | Default device routing (`auto` sends `qwen-tts` to `cpu` and `f5-*` to `gpu`) |
+| `QWEN_TTS_IMAGE` | No | `localhost/qwen-tts:cpu` | Container image for CPU TTS sidecar |
+| `F5_TTS_IMAGE` | No | `localhost/f5-tts:gpu` | Container image for GPU TTS engine |
+| `AUDIO_ANALYZER_IMAGE` | No | `localhost/audio-analyzer:cpu` | Container image for CPU transcription and comparison sidecar |
+| `VOICES_DIR` | No | `~/voices` | Directory storing `<voice_id>/ref.wav` and `meta.json` |
+| `AUDIO_IDLE_UNLOAD_S` | No | `900` | Idle timeout (seconds) before stopping audio containers; `0` disables it |
+| `AUDIO_URL_MAX_BYTES` | No | `26214400` | Max download size (25 MiB) when creating a voice from `url` |
 
 ## Local development
 

@@ -41,6 +41,7 @@ MODELS_HOST_DIR = os.getenv("MODELS_HOST_DIR", "")
 ENGINE_NETWORK = os.getenv("ENGINE_NETWORK", "nuc-infra_ai-isolated-net")
 GH_USER = os.getenv("GH_USER", "")
 import acp_proxy  # noqa: E402
+import audio  # noqa: E402
 import catalog  # noqa: E402
 import ctxlimits  # noqa: E402
 import taxonomy  # noqa: E402
@@ -839,6 +840,7 @@ async def stop_engine() -> None:
         rc = await podman_rc("container", "exists", ENGINE_CONTAINER)
         if rc == 0:
             raise RuntimeError(f"Container {ENGINE_CONTAINER!r} still exists after stop+rm")
+        await audio.stop_gpu_container()
     finally:
         # active_alias is cleared on BOTH success and failure (including a
         # PodmanTimeout propagating from any of the calls above): once we no
@@ -1430,6 +1432,49 @@ async def _clear_swapping() -> None:
     await asyncio.shield(_do())
 
 
+async def acquire_audio_gpu(alias: str, start_fn) -> None:
+    """Acquire the exclusive GPU slot for an audio model, draining and stopping any active engine."""
+    global _swapping, _inflight, active_alias
+    while True:
+        async with _guard:
+            if _swapping:
+                await _guard.wait_for(lambda: not _swapping)
+                continue
+            if active_alias == alias:
+                _inflight += 1
+                return
+            _swapping = True
+            try:
+                while _inflight > 0:
+                    await _guard.wait()
+            except BaseException:
+                _swapping = False
+                _guard.notify_all()
+                raise
+        try:
+            log.info("Swapping GPU engine: %s -> %s", active_alias, alias)
+            await stop_engine()
+            await asyncio.sleep(VRAM_COOLDOWN_S)
+            await start_fn()
+        except PodmanTimeout as exc:
+            await _clear_swapping()
+            log.error("Podman timed out during audio GPU swap to %r: %s", alias, exc)
+            raise HTTPException(503, f"Audio GPU swap timed out for {alias!r}; retry") from exc
+        except BaseException:
+            await _clear_swapping()
+            raise
+        try:
+            async with _guard:
+                _swapping = False
+                _inflight += 1
+                active_alias = alias
+                _guard.notify_all()
+        except BaseException:
+            await _clear_swapping()
+            raise
+        return
+
+
 async def release_engine() -> None:
     global _inflight, _engine_idle_since
     async with _guard:
@@ -1572,17 +1617,27 @@ async def refresh_api_limits() -> dict:
 async def _idle_unload_if_due() -> str | None:
     """Stop the engine (freeing VRAM and RAM) when it served nothing for ENGINE_IDLE_UNLOAD_S."""
     global active_alias, _swapping, _engine_idle_since
-    if ENGINE_IDLE_UNLOAD_S <= 0 or active_alias is None:
+    idle_limit = (
+        audio.AUDIO_IDLE_UNLOAD_S
+        if isinstance(active_alias, str) and active_alias.startswith("audio:") and audio.AUDIO_IDLE_UNLOAD_S > 0
+        else ENGINE_IDLE_UNLOAD_S
+    )
+    if idle_limit <= 0 or active_alias is None:
         return None
     idle_since = _engine_idle_since
     if (_inflight > 0 or _swapping or idle_since is None
-            or asyncio.get_running_loop().time() - idle_since < ENGINE_IDLE_UNLOAD_S):
+            or asyncio.get_running_loop().time() - idle_since < idle_limit):
         return None
     async with _guard:
         # re-read the stamp: a request may have used the engine while we waited
         idle_since = _engine_idle_since
+        idle_limit = (
+            audio.AUDIO_IDLE_UNLOAD_S
+            if isinstance(active_alias, str) and active_alias.startswith("audio:") and audio.AUDIO_IDLE_UNLOAD_S > 0
+            else ENGINE_IDLE_UNLOAD_S
+        )
         if (_inflight > 0 or _swapping or active_alias is None or idle_since is None
-                or asyncio.get_running_loop().time() - idle_since < ENGINE_IDLE_UNLOAD_S):
+                or asyncio.get_running_loop().time() - idle_since < idle_limit):
             return None
         prev = active_alias
         _swapping = True
@@ -1614,6 +1669,7 @@ async def _maintenance_loop() -> None:
         try:
             await _idle_unload_if_due()
             await _stop_idle_vision_sidecar()
+            await audio.stop_idle_sidecars()
             removed = acp_proxy.sweep_stale_workdirs()
             if removed:
                 log.info("Removed %d stale agent work dir(s)", removed)
@@ -1663,6 +1719,7 @@ async def lifespan(app: FastAPI):
         await _podman_exec("rm", "--ignore", "-f", VISION_SIDECAR_CONTAINER, timeout=PODMAN_TIMEOUT_S)
     except PodmanTimeout as exc:
         log.warning("Startup cleanup of the vision sidecar timed out: %s", exc)
+    await audio.cleanup_containers()
 
     if WRAPPER_MODE == "persistent" and DEFAULT_MODEL:
         registry = scan_registry()
@@ -1693,6 +1750,7 @@ async def lifespan(app: FastAPI):
         await _podman_exec("rm", "--ignore", "-f", VISION_SIDECAR_CONTAINER, timeout=PODMAN_TIMEOUT_S)
     except PodmanTimeout as exc:
         log.warning("Shutdown cleanup of the vision sidecar timed out: %s", exc)
+    await audio.cleanup_containers()
 
 
 app = FastAPI(title="ai-wrapper", version="1.0.0", lifespan=lifespan)
@@ -1704,6 +1762,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(audio.build_router(sys.modules[__name__]))
 
 
 # Fix 11: /health does NOT expose active_model (unauthenticated endpoint)
