@@ -93,6 +93,7 @@ services:
       - ALLOW_ANONYMOUS=${ALLOW_ANONYMOUS:-}
       - PODMAN_URL=unix:///run/podman/podman.sock
       - MODELS_DIR=/models
+      - VOICES_DIR=/models/.voices
       - MODELS_HOST_DIR=${MODELS_HOST_DIR}
       # Same host dir llama-switch uses (%h/.cache/llama-engine), so both launchers share
       # strata's prepared /data and rstrata's compiled NVRTC kernels; .env may override it.
@@ -105,7 +106,7 @@ services:
     volumes:
       # Fix 12: plain mount, no :z — do not SELinux-relabel a socket
       - /run/user/1000/podman/podman.sock:/run/podman/podman.sock
-      - ${MODELS_HOST_DIR:-./data/models}:/models:ro,z
+      - ${MODELS_HOST_DIR:-./data/models}:/models:z
       - ./data/api_keys.txt:/app/api_keys.txt:z
       # Engine cache dir at the SAME path as on the host: the wrapper creates <dir>/<engine>
       # (podman run -v uses host paths) before starting strata/rstrata.
