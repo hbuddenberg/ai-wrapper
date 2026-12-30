@@ -28,7 +28,7 @@ import wave
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
@@ -36,6 +36,7 @@ log = logging.getLogger("ai-wrapper.audio")
 
 TARGET_SAMPLE_RATE = 24000
 AUDIO_PORT = 8080
+DEFAULT_DEMO_TEXT = "Hola, esta es una muestra de prueba para escuchar cómo suena esta voz clonada."
 AUDIO_GPU_CONTAINER = "audio-gpu"
 AUDIO_CPU_CONTAINER = "audio-cpu"
 AUDIO_ANALYZER_CONTAINER = "audio-analyzer"
@@ -795,6 +796,20 @@ async def cleanup_containers() -> None:
     _gpu_audio_container_active = False
 
 
+def _voice_meta(vdir: Path, raw_meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return voice metadata enriched with persistent demo audio fields."""
+    if raw_meta is None:
+        meta = json.loads((vdir / "meta.json").read_text(encoding="utf-8"))
+    else:
+        meta = dict(raw_meta)
+    meta["has_demo"] = (vdir / "demo.wav").is_file()
+    meta["demo_text"] = meta.get("demo_text")
+    meta["demo_model"] = meta.get("demo_model")
+    meta["demo_language"] = meta.get("demo_language")
+    meta["demo_duration_s"] = meta.get("demo_duration_s")
+    return meta
+
+
 def _load_voice(voice_id: str) -> tuple[dict, bytes]:
     _validate_voice_id(voice_id)
     vdir = _voices_root() / voice_id
@@ -873,6 +888,14 @@ class SpeechRequest(BaseModel):
     analyze: bool = False
 
 
+class VoiceDemoRequest(BaseModel):
+    text: str | None = None
+    model: str = "f5-tts"
+    language: str = "es"
+    device: str = "auto"
+    variant: str | None = None
+
+
 class TranscribeRequest(BaseModel):
     wav_b64: str | None = None
     voice: str | None = None
@@ -920,7 +943,7 @@ def build_router(host: Any) -> APIRouter:
                 meta_path = entry / "meta.json"
                 if entry.is_dir() and meta_path.is_file():
                     try:
-                        voices.append(json.loads(meta_path.read_text(encoding="utf-8")))
+                        voices.append(_voice_meta(entry))
                     except (OSError, json.JSONDecodeError):
                         continue
         return {"voices": voices}
@@ -984,7 +1007,7 @@ def build_router(host: Any) -> APIRouter:
             "created_at": int(time.time()),
         }
         (vdir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-        return JSONResponse(meta, status_code=201)
+        return JSONResponse(_voice_meta(vdir, meta), status_code=201)
 
     @router.get("/voices/{voice_id}/audio")
     async def get_voice_audio(voice_id: str, request: Request):
@@ -992,6 +1015,44 @@ def build_router(host: Any) -> APIRouter:
         _require_enabled()
         _meta, wav_bytes = _load_voice(voice_id)
         return Response(content=wav_bytes, media_type="audio/wav")
+
+    @router.get("/voices/{voice_id}/demo")
+    async def get_voice_demo(voice_id: str, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        _load_voice(voice_id)
+        demo_path = _voices_root() / voice_id / "demo.wav"
+        if not demo_path.is_file():
+            raise HTTPException(404, f"Demo audio for voice {voice_id!r} not found")
+        return Response(content=demo_path.read_bytes(), media_type="audio/wav")
+
+    @router.post("/voices/{voice_id}/demo")
+    async def create_voice_demo(
+        voice_id: str,
+        request: Request,
+        req: VoiceDemoRequest = Body(default_factory=VoiceDemoRequest),
+    ):
+        _host.check_auth(request)
+        _require_enabled()
+        demo_text = (req.text or "").strip() or DEFAULT_DEMO_TEXT
+        synth = await _synthesize_speech(
+            voice_id=voice_id,
+            text=demo_text,
+            model=req.model,
+            device=req.device,
+            language=req.language,
+            variant=req.variant,
+        )
+        vdir = _voices_root() / voice_id
+        (vdir / "demo.wav").write_bytes(synth["wav_bytes"])
+        meta_path = vdir / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["demo_text"] = demo_text
+        meta["demo_model"] = synth["target_model"]
+        meta["demo_language"] = req.language
+        meta["demo_duration_s"] = round(synth["duration_s"], 3)
+        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return _voice_meta(vdir, meta)
 
     @router.delete("/voices/{voice_id}")
     async def delete_voice(voice_id: str, request: Request):
@@ -1032,22 +1093,30 @@ def build_router(host: Any) -> APIRouter:
             {"ref_wav_b64": ref_b64, "gen_wav_b64": req.gen_wav_b64, "expected_text": req.expected_text},
         )
 
-    @router.post("/speech")
-    async def speech(req: SpeechRequest, request: Request):
+    async def _synthesize_speech(
+        *,
+        voice_id: str,
+        text: str,
+        model: str,
+        device: str,
+        language: str,
+        variant: str | None = None,
+        mode: str = "base",
+        nfe_step: int = 32,
+        speed: float = 1.0,
+        cross_fade_duration: float = 0.15,
+    ) -> dict[str, Any]:
         global _gpu_audio_container_active, _cpu_tts_started, _cpu_tts_last_used
-        _host.check_auth(request)
-        _require_enabled()
+        if model not in AUDIO_MODELS:
+            raise HTTPException(400, f"Unsupported audio model {model!r}; available: {list(AUDIO_MODELS)}")
 
-        if req.model not in AUDIO_MODELS:
-            raise HTTPException(400, f"Unsupported audio model {req.model!r}; available: {list(AUDIO_MODELS)}")
-
-        if req.model == "f5-tts":
-            lang_key = (req.language or "es").strip().lower()
+        if model == "f5-tts":
+            lang_key = (language or "es").strip().lower()
             target_model = F5_LANGUAGE_MAP.get(lang_key)
             if not target_model:
                 raise HTTPException(
                     400,
-                    f"Unsupported language {req.language!r} for f5-tts; supported: {sorted(F5_LANGUAGE_MAP)}",
+                    f"Unsupported language {language!r} for f5-tts; supported: {sorted(F5_LANGUAGE_MAP)}",
                 )
             entry = _f5_catalog_by_dir(target_model)
             if entry is None or not _is_f5_pack_installed(_models_root() / target_model, entry):
@@ -1058,29 +1127,29 @@ def build_router(host: Any) -> APIRouter:
                     f"download it via POST /v1/audio/f5/models/{dl_lang}/download",
                 )
         else:
-            target_model = req.model
+            target_model = model
 
-        target_device = _resolve_device(target_model, req.device)
-        meta, ref_wav_bytes = _load_voice(req.voice)
+        target_device = _resolve_device(target_model, device)
+        meta, ref_wav_bytes = _load_voice(voice_id)
         ref_wav_b64 = base64.b64encode(ref_wav_bytes).decode("ascii")
         ref_text = str(meta.get("ref_text") or "")
 
         image = _image_for_model(target_model)
         payload: dict[str, Any] = {
             "model": target_model,
-            "input": req.input,
+            "input": text,
             "ref_wav_b64": ref_wav_b64,
             "ref_text": ref_text,
-            "nfe_step": req.nfe_step,
-            "speed": req.speed,
-            "cross_fade_duration": req.cross_fade_duration,
+            "nfe_step": nfe_step,
+            "speed": speed,
+            "cross_fade_duration": cross_fade_duration,
         }
         qwen_variant: str | None = None
         container_env: dict[str, str] | None = None
         if target_model == "qwen-tts":
-            qwen_variant, qwen_entry = _resolve_qwen_variant(req.variant, req.mode)
+            qwen_variant, qwen_entry = _resolve_qwen_variant(variant, mode)
             container_env = {"MODEL_PATH": f"/models/qwen-tts/{qwen_entry['filename']}"}
-            payload["language"] = req.language
+            payload["language"] = language
 
         t0 = time.perf_counter()
         if target_device == "gpu":
@@ -1145,19 +1214,47 @@ def build_router(host: Any) -> APIRouter:
             except ValueError:
                 pass
 
+        return {
+            "wav_bytes": wav_bytes,
+            "duration_s": duration_s,
+            "gen_time_s": gen_time_s,
+            "rtf": rtf,
+            "target_model": target_model,
+            "target_device": target_device,
+            "ref_wav_b64": ref_wav_b64,
+        }
+
+    @router.post("/speech")
+    async def speech(req: SpeechRequest, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+
+        synth = await _synthesize_speech(
+            voice_id=req.voice,
+            text=req.input,
+            model=req.model,
+            device=req.device,
+            language=req.language,
+            variant=req.variant,
+            mode=req.mode,
+            nfe_step=req.nfe_step,
+            speed=req.speed,
+            cross_fade_duration=req.cross_fade_duration,
+        )
+        wav_bytes = synth["wav_bytes"]
         headers = {
-            "X-Audio-Duration-S": f"{duration_s:.3f}",
-            "X-Gen-Time-S": f"{gen_time_s:.3f}",
-            "X-RTF": f"{rtf:.3f}",
-            "X-Audio-Model": target_model,
-            "X-Audio-Device": target_device,
+            "X-Audio-Duration-S": f"{synth['duration_s']:.3f}",
+            "X-Gen-Time-S": f"{synth['gen_time_s']:.3f}",
+            "X-RTF": f"{synth['rtf']:.3f}",
+            "X-Audio-Model": synth["target_model"],
+            "X-Audio-Device": synth["target_device"],
         }
 
         if req.analyze:
             metrics = await _call_analyzer(
                 "/compare",
                 {
-                    "ref_wav_b64": ref_wav_b64,
+                    "ref_wav_b64": synth["ref_wav_b64"],
                     "gen_wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
                     "expected_text": req.input,
                 },

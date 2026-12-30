@@ -656,3 +656,83 @@ def test_qwen_tts_variant_selection_and_missing_400(monkeypatch, tmp_path):
         assert len(cpu_runs) == 2
         assert "MODEL_PATH=/models/qwen-tts/qwen-talker-1.7b-customvoice-Q4_K_M.gguf" in cpu_runs[1]
         assert any("stop" in c and audio.AUDIO_CPU_CONTAINER in c for c in podman_calls)
+
+
+def test_voice_demo_generate_persist_and_get(monkeypatch, tmp_path):
+    qwen_dir = tmp_path / "models" / "qwen-tts"
+    qwen_dir.mkdir(parents=True)
+    (qwen_dir / "qwen-talker-1.7b-base-Q4_K_M.gguf").write_bytes(b"gguf")
+
+    gen_wav = _make_wav_bytes(0.25, sr=24000, channels=1)
+    captured_inputs = []
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        assert url.endswith("/v1/audio/speech")
+        captured_inputs.append(kwargs["json"]["input"])
+        return httpx.Response(
+            200,
+            content=gen_wav,
+            headers={"X-Audio-Duration-S": "0.250", "X-Gen-Time-S": "0.040", "X-RTF": "0.160"},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "demo-v1", "wav_b64": wav_b64, "ref_text": "hola"},
+    ).status_code == 201
+
+    # Before demo generation: metadata has has_demo=False and GET /demo returns 404
+    listed_before = client.get("/v1/audio/voices").json()["voices"]
+    assert len(listed_before) == 1
+    assert listed_before[0]["has_demo"] is False
+    assert listed_before[0]["demo_text"] is None
+    assert listed_before[0]["demo_model"] is None
+    assert listed_before[0]["demo_language"] is None
+    assert listed_before[0]["demo_duration_s"] is None
+    assert client.get("/v1/audio/voices/demo-v1/demo").status_code == 404
+
+    # Generate demo with blank text -> falls back to DEFAULT_DEMO_TEXT
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        post_resp = client.post(
+            "/v1/audio/voices/demo-v1/demo",
+            json={"text": "   ", "model": "qwen-tts", "language": "es"},
+        )
+    assert post_resp.status_code == 200
+    meta = post_resp.json()
+    assert meta["has_demo"] is True
+    assert meta["demo_text"] == audio.DEFAULT_DEMO_TEXT
+    assert meta["demo_model"] == "qwen-tts"
+    assert meta["demo_language"] == "es"
+    assert meta["demo_duration_s"] == 0.25
+    assert captured_inputs == [audio.DEFAULT_DEMO_TEXT]
+    assert (tmp_path / "voices" / "demo-v1" / "demo.wav").read_bytes() == gen_wav
+
+    # GET /v1/audio/voices reflects persisted demo metadata
+    listed_after = client.get("/v1/audio/voices").json()["voices"]
+    assert listed_after[0]["has_demo"] is True
+    assert listed_after[0]["demo_text"] == audio.DEFAULT_DEMO_TEXT
+    assert listed_after[0]["demo_model"] == "qwen-tts"
+    assert listed_after[0]["demo_language"] == "es"
+    assert listed_after[0]["demo_duration_s"] == 0.25
+
+    # GET /v1/audio/voices/{id}/demo returns 200 audio/wav
+    get_resp = client.get("/v1/audio/voices/demo-v1/demo")
+    assert get_resp.status_code == 200
+    assert get_resp.headers["content-type"] == "audio/wav"
+    assert get_resp.content == gen_wav
+
+    # Auth enforcement on demo endpoints
+    monkeypatch.setattr(main, "ALLOW_ANONYMOUS", False)
+    monkeypatch.setattr(main, "API_KEY", "secret-key")
+    assert client.get("/v1/audio/voices/demo-v1/demo").status_code == 401
+    assert client.post("/v1/audio/voices/demo-v1/demo", json={}).status_code == 401
