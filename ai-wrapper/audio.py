@@ -551,13 +551,33 @@ YOUTUBE_HOSTS = frozenset(
     {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 )
 
+ADAPT_TEXT_LANGUAGES: dict[str, str] = {
+    "es": "Spanish",
+    "en": "English",
+    "pt": "Portuguese",
+    "fr": "French",
+    "de": "German",
+    "ja": "Japanese",
+    "zh": "Chinese",
+    "ko": "Korean",
+    "ru": "Russian",
+    "it": "Italian",
+}
+
 ADAPT_TEXT_REGIONS: dict[str, str] = {
-    "neutral": "Neutral Spanish",
-    "cl": "Chilean Spanish (Chile)",
-    "ar": "Argentine Spanish (Argentina, Rioplatense)",
-    "mx": "Mexican Spanish (Mexico)",
-    "co": "Colombian Spanish (Colombia)",
-    "es": "Peninsular Spanish (Spain)",
+    "neutral": "neutral / standard register",
+    "cl": "Chile, Chilean",
+    "ar": "Argentina, Rioplatense",
+    "mx": "Mexico, Mexican",
+    "co": "Colombia, Colombian",
+    "es": "Spain, Peninsular",
+    "en-us": "United States, American",
+    "en-gb": "United Kingdom, British",
+    "en-au": "Australia, Australian",
+    "pt-br": "Brazil, Brazilian",
+    "pt-pt": "Portugal, European",
+    "fr-fr": "France, Metropolitan",
+    "fr-ca": "Canada, Québécois",
 }
 
 
@@ -950,6 +970,7 @@ class VoiceDemoRequest(BaseModel):
 
 class AdaptTextRequest(BaseModel):
     text: str = Field(..., min_length=1)
+    language: str = "es"
     region: str = "neutral"
     style_note: str | None = None
 
@@ -1347,14 +1368,21 @@ def build_router(host: Any) -> APIRouter:
     async def adapt_text(req: AdaptTextRequest, request: Request):
         _host.check_auth(request)
         _require_enabled()
+        lang_key = req.language.strip().lower()
+        if lang_key not in ADAPT_TEXT_LANGUAGES:
+            raise HTTPException(
+                400,
+                f"Unsupported language {req.language!r}; supported: {list(ADAPT_TEXT_LANGUAGES)}",
+            )
         region_key = req.region.strip().lower()
         if region_key not in ADAPT_TEXT_REGIONS:
             raise HTTPException(
                 400,
                 f"Unsupported region {req.region!r}; supported: {list(ADAPT_TEXT_REGIONS)}",
             )
-        if region_key == "neutral":
-            return {"text": req.text, "region": "neutral", "model": None}
+        has_style_note = bool(req.style_note and req.style_note.strip())
+        if lang_key == "es" and region_key == "neutral" and not has_style_note:
+            return {"text": req.text, "language": lang_key, "region": region_key, "model": None}
 
         active = _host.active_alias
         if isinstance(active, str) and active and not active.startswith(("__audio__:", "audio:")):
@@ -1370,14 +1398,15 @@ def build_router(host: Any) -> APIRouter:
                 raise HTTPException(503, "No chat model available for text adaptation")
             model = candidates[0]
 
-        region_label = ADAPT_TEXT_REGIONS[region_key]
+        lang_name = ADAPT_TEXT_LANGUAGES[lang_key]
+        region_desc = ADAPT_TEXT_REGIONS[region_key]
         system_prompt = (
-            f"Rewrite the user's text naturally in {region_label}, using authentic local dialect, "
-            "vocabulary, and idioms where appropriate. Preserve the original meaning and natural "
-            "punctuation suitable for text-to-speech. Return ONLY the rewritten text with no "
-            "surrounding quotes, markdown, or commentary."
+            f"Rewrite or translate the text into {lang_name} ({region_desc}) using natural "
+            "local idioms, vocabulary, and phrasing where appropriate. Preserve the original "
+            "meaning and natural punctuation suitable for text-to-speech. Return ONLY the "
+            "adapted text with no surrounding quotes, markdown, or commentary."
         )
-        if req.style_note and req.style_note.strip():
+        if has_style_note:
             system_prompt += f" Style note: {req.style_note.strip()}"
 
         headers: dict[str, str] = {}
@@ -1415,7 +1444,7 @@ def build_router(host: Any) -> APIRouter:
         if not adapted:
             raise HTTPException(502, "LLM returned empty adapted text")
 
-        return {"text": adapted, "region": region_key, "model": model}
+        return {"text": adapted, "language": lang_key, "region": region_key, "model": model}
 
     @router.get("/f5/models")
     async def list_f5_models(request: Request):

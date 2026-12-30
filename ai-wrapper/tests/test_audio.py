@@ -873,30 +873,49 @@ def test_adapt_text_neutral_and_chilean(monkeypatch):
 
     auth_headers = {"Authorization": "Bearer secret-key"}
 
-    # Neutral passthrough -> no LLM call
+    # Neutral es passthrough (with explicit and omitted language) -> no LLM call
     r_neutral = client.post(
         "/v1/audio/adapt-text",
         headers=auth_headers,
-        json={"text": "Hola amigo, vamos ahora.", "region": "neutral"},
+        json={"text": "Hola amigo, vamos ahora.", "language": "es", "region": "neutral"},
     )
     assert r_neutral.status_code == 200
     assert r_neutral.json() == {
         "text": "Hola amigo, vamos ahora.",
+        "language": "es",
+        "region": "neutral",
+        "model": None,
+    }
+    r_default_lang = client.post(
+        "/v1/audio/adapt-text",
+        headers=auth_headers,
+        json={"text": "Hola amigo, vamos ahora.", "region": "neutral"},
+    )
+    assert r_default_lang.status_code == 200
+    assert r_default_lang.json() == {
+        "text": "Hola amigo, vamos ahora.",
+        "language": "es",
         "region": "neutral",
         "model": None,
     }
     assert captured_requests == []
 
-    # Chilean adaptation -> calls local chat completions with forwarded auth
+    # Chilean Spanish adaptation -> calls local chat completions with forwarded auth
     with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
         r_cl = client.post(
             "/v1/audio/adapt-text",
             headers=auth_headers,
-            json={"text": "Oye amigo, vamos ahora.", "region": "cl", "style_note": "casual"},
+            json={
+                "text": "Oye amigo, vamos ahora.",
+                "language": "es",
+                "region": "cl",
+                "style_note": "casual",
+            },
         )
     assert r_cl.status_code == 200
     assert r_cl.json() == {
         "text": "Oye po, vamos al tiro!",
+        "language": "es",
         "region": "cl",
         "model": "qwen3-chat",
     }
@@ -905,5 +924,70 @@ def test_adapt_text_neutral_and_chilean(monkeypatch):
     assert req_url == "http://127.0.0.1:8000/v1/chat/completions"
     assert req_kwargs["headers"]["Authorization"] == "Bearer secret-key"
     assert req_kwargs["json"]["model"] == "qwen3-chat"
-    assert "Chilean Spanish" in req_kwargs["json"]["messages"][0]["content"]
+    assert "Spanish" in req_kwargs["json"]["messages"][0]["content"]
+    assert "Chile" in req_kwargs["json"]["messages"][0]["content"]
     assert "casual" in req_kwargs["json"]["messages"][0]["content"]
+
+
+def test_adapt_text_english_us_and_validation(monkeypatch):
+    monkeypatch.setattr(main, "active_alias", "qwen3-chat")
+    monkeypatch.setattr(main, "ALLOW_ANONYMOUS", True)
+
+    captured_requests = []
+
+    async def fake_post(url, kwargs):
+        captured_requests.append((url, kwargs))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "Hey buddy, let's head out now!"}}]},
+            request=httpx.Request("POST", url),
+        )
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r_en = client.post(
+            "/v1/audio/adapt-text",
+            json={"text": "Hola amigo, vamos ahora.", "language": "en", "region": "en-us"},
+        )
+    assert r_en.status_code == 200
+    assert r_en.json() == {
+        "text": "Hey buddy, let's head out now!",
+        "language": "en",
+        "region": "en-us",
+        "model": "qwen3-chat",
+    }
+    assert len(captured_requests) == 1
+    sys_prompt = captured_requests[0][1]["json"]["messages"][0]["content"]
+    assert "English" in sys_prompt
+    assert "United States" in sys_prompt
+
+    # Neutral es with style_note -> calls LLM instead of passthrough
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r_note = client.post(
+            "/v1/audio/adapt-text",
+            json={
+                "text": "Hola amigo.",
+                "language": "es",
+                "region": "neutral",
+                "style_note": "formal",
+            },
+        )
+    assert r_note.status_code == 200
+    assert len(captured_requests) == 2
+
+    # Unsupported language / region -> 400
+    assert (
+        client.post(
+            "/v1/audio/adapt-text",
+            json={"text": "Hola", "language": "xx", "region": "neutral"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/v1/audio/adapt-text",
+            json={"text": "Hola", "language": "es", "region": "zz"},
+        ).status_code
+        == 400
+    )
