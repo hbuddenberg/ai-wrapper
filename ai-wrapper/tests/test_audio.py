@@ -736,3 +736,174 @@ def test_voice_demo_generate_persist_and_get(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "API_KEY", "secret-key")
     assert client.get("/v1/audio/voices/demo-v1/demo").status_code == 401
     assert client.post("/v1/audio/voices/demo-v1/demo", json={}).status_code == 401
+
+
+def test_create_voice_youtube_url_routes_to_analyzer(monkeypatch):
+    yt_wav = _make_wav_bytes(0.2, sr=24000, channels=1)
+    yt_b64 = base64.b64encode(yt_wav).decode("ascii")
+    analyzer_calls = []
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        analyzer_calls.append((url, kwargs["json"]))
+        if url.endswith("/extract-youtube"):
+            return httpx.Response(
+                200,
+                json={"wav_b64": yt_b64, "duration_s": 0.2},
+                request=httpx.Request("POST", url),
+            )
+        if url.endswith("/transcribe"):
+            return httpx.Response(
+                200,
+                json={"text": "hola mundo", "language": "es", "duration_s": 0.2},
+                request=httpx.Request("POST", url),
+            )
+        raise AssertionError(f"Unexpected POST url: {url}")
+
+    async def fail_fetch_audio_url(url):
+        raise AssertionError(f"_fetch_audio_url must not be called for YouTube URLs: {url}")
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+    monkeypatch.setattr(audio, "_fetch_audio_url", fail_fetch_audio_url)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        resp = client.post(
+            "/v1/audio/voices",
+            json={
+                "voice_id": "yt-v1",
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "start_s": 12.5,
+                "duration_s": 8.0,
+            },
+        )
+
+    assert resp.status_code == 201
+    meta = resp.json()
+    assert meta["voice_id"] == "yt-v1"
+    assert meta["ref_text"] == "hola mundo"
+    assert len(analyzer_calls) == 2
+    yt_url, yt_payload = analyzer_calls[0]
+    assert yt_url.endswith("/extract-youtube")
+    assert yt_payload == {
+        "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "start_s": 12.5,
+        "duration_s": 8.0,
+    }
+
+
+def test_speech_forwards_instruct_to_qwen_tts(monkeypatch, tmp_path):
+    qwen_dir = tmp_path / "models" / "qwen-tts"
+    qwen_dir.mkdir(parents=True)
+    (qwen_dir / "qwen-talker-1.7b-customvoice-Q4_K_M.gguf").write_bytes(b"gguf")
+
+    gen_wav = _make_wav_bytes(0.25, sr=24000, channels=1)
+    captured_payloads = []
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        assert url.endswith("/v1/audio/speech")
+        captured_payloads.append(kwargs["json"])
+        return httpx.Response(
+            200,
+            content=gen_wav,
+            headers={"X-Audio-Duration-S": "0.250"},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "qwen-v1", "wav_b64": wav_b64, "ref_text": "hola"},
+    ).status_code == 201
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        resp = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "qwen-tts",
+                "variant": "1.7b-customvoice-q4",
+                "mode": "customvoice",
+                "voice": "qwen-v1",
+                "input": "hola amigo",
+                "instruct": "Speak with warm enthusiasm",
+            },
+        )
+
+    assert resp.status_code == 200
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["instruct"] == "Speak with warm enthusiasm"
+
+
+def test_adapt_text_neutral_and_chilean(monkeypatch):
+    monkeypatch.setattr(main, "active_alias", "qwen3-chat")
+    monkeypatch.setattr(main, "ALLOW_ANONYMOUS", False)
+    monkeypatch.setattr(main, "API_KEY", "secret-key")
+
+    captured_requests = []
+
+    async def fake_post(url, kwargs):
+        captured_requests.append((url, kwargs))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "Oye po, vamos al tiro!"}}]},
+            request=httpx.Request("POST", url),
+        )
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    # Unauthenticated request -> 401
+    assert client.post(
+        "/v1/audio/adapt-text",
+        json={"text": "Hola amigo", "region": "neutral"},
+    ).status_code == 401
+
+    auth_headers = {"Authorization": "Bearer secret-key"}
+
+    # Neutral passthrough -> no LLM call
+    r_neutral = client.post(
+        "/v1/audio/adapt-text",
+        headers=auth_headers,
+        json={"text": "Hola amigo, vamos ahora.", "region": "neutral"},
+    )
+    assert r_neutral.status_code == 200
+    assert r_neutral.json() == {
+        "text": "Hola amigo, vamos ahora.",
+        "region": "neutral",
+        "model": None,
+    }
+    assert captured_requests == []
+
+    # Chilean adaptation -> calls local chat completions with forwarded auth
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r_cl = client.post(
+            "/v1/audio/adapt-text",
+            headers=auth_headers,
+            json={"text": "Oye amigo, vamos ahora.", "region": "cl", "style_note": "casual"},
+        )
+    assert r_cl.status_code == 200
+    assert r_cl.json() == {
+        "text": "Oye po, vamos al tiro!",
+        "region": "cl",
+        "model": "qwen3-chat",
+    }
+    assert len(captured_requests) == 1
+    req_url, req_kwargs = captured_requests[0]
+    assert req_url == "http://127.0.0.1:8000/v1/chat/completions"
+    assert req_kwargs["headers"]["Authorization"] == "Bearer secret-key"
+    assert req_kwargs["json"]["model"] == "qwen3-chat"
+    assert "Chilean Spanish" in req_kwargs["json"]["messages"][0]["content"]
+    assert "casual" in req_kwargs["json"]["messages"][0]["content"]

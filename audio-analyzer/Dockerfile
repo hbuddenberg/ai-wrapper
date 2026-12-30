@@ -13,7 +13,8 @@ RUN pip install --no-cache-dir \
     scipy \
     resemblyzer \
     fastapi \
-    "uvicorn[standard]"
+    "uvicorn[standard]" \
+    yt-dlp
 
 WORKDIR /app
 COPY server.py /app/server.py

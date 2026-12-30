@@ -16,6 +16,7 @@ from email.policy import default as email_policy
 import io
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -546,6 +547,43 @@ def _wav_duration_s(wav_bytes: bytes) -> float:
         return 0.0
 
 
+YOUTUBE_HOSTS = frozenset(
+    {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
+)
+
+ADAPT_TEXT_REGIONS: dict[str, str] = {
+    "neutral": "Neutral Spanish",
+    "cl": "Chilean Spanish (Chile)",
+    "ar": "Argentine Spanish (Argentina, Rioplatense)",
+    "mx": "Mexican Spanish (Mexico)",
+    "co": "Colombian Spanish (Colombia)",
+    "es": "Peninsular Spanish (Spain)",
+}
+
+
+def _is_youtube_url(url: str) -> bool:
+    """Return True when url is an http(s) URL pointing to a YouTube domain."""
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ("http", "https"):
+        return False
+    return (parts.hostname or "").lower() in YOUTUBE_HOSTS
+
+
+def _parse_clip_float(raw: Any, default: float, name: str) -> float:
+    if raw is None or raw == "":
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, f"Invalid {name}: {raw!r}") from exc
+    if not math.isfinite(val):
+        raise HTTPException(400, f"Invalid {name}: {raw!r}")
+    return val
+
+
 async def _check_audio_url(url: str) -> str:
     """Validate an http(s) audio URL against SSRF using main's DNS/IP guards."""
     try:
@@ -874,6 +912,18 @@ def _image_for_model(model: str) -> str:
     return QWEN_TTS_IMAGE if model == "qwen-tts" else F5_TTS_IMAGE
 
 
+class VoiceCreateRequest(BaseModel):
+    name: str = ""
+    voice_id: str | None = None
+    ref_text: str = ""
+    language: str | None = None
+    source_lang: str | None = None
+    url: str | None = None
+    wav_b64: str | None = None
+    start_s: float = Field(default=0.0, ge=0.0)
+    duration_s: float = Field(default=10.0, ge=1.0, le=30.0)
+
+
 class SpeechRequest(BaseModel):
     model: str = AUDIO_DEFAULT_MODEL
     voice: str = Field(..., min_length=1)
@@ -882,6 +932,7 @@ class SpeechRequest(BaseModel):
     language: str = "es"
     variant: str | None = None
     mode: str = "base"
+    instruct: str | None = None
     nfe_step: int = Field(default=32, ge=1, le=128)
     speed: float = Field(default=1.0, gt=0.1, le=3.0)
     cross_fade_duration: float = Field(default=0.15, ge=0.0, le=2.0)
@@ -894,6 +945,13 @@ class VoiceDemoRequest(BaseModel):
     language: str = "es"
     device: str = "auto"
     variant: str | None = None
+    instruct: str | None = None
+
+
+class AdaptTextRequest(BaseModel):
+    text: str = Field(..., min_length=1)
+    region: str = "neutral"
+    style_note: str | None = None
 
 
 class TranscribeRequest(BaseModel):
@@ -960,6 +1018,8 @@ def build_router(host: Any) -> APIRouter:
             ref_text = fields.get("ref_text") or ""
             language = fields.get("language") or None
             source_lang = fields.get("source_lang")
+            start_s = _parse_clip_float(fields.get("start_s"), 0.0, "start_s")
+            duration_s = _parse_clip_float(fields.get("duration_s"), 10.0, "duration_s")
         else:
             try:
                 body = await request.json()
@@ -972,8 +1032,23 @@ def build_router(host: Any) -> APIRouter:
             ref_text = str(body.get("ref_text") or "")
             language = body.get("language")
             source_lang = body.get("source_lang")
+            start_s = _parse_clip_float(body.get("start_s"), 0.0, "start_s")
+            duration_s = _parse_clip_float(body.get("duration_s"), 10.0, "duration_s")
             if body.get("url"):
-                raw_audio = await _fetch_audio_url(str(body["url"]))
+                raw_url = str(body["url"]).strip()
+                if _is_youtube_url(raw_url):
+                    yt_res = await _call_analyzer(
+                        "/extract-youtube",
+                        {"url": raw_url, "start_s": start_s, "duration_s": duration_s},
+                    )
+                    try:
+                        raw_audio = base64.b64decode(str(yt_res.get("wav_b64") or ""), validate=True)
+                    except Exception as exc:
+                        raise HTTPException(502, f"Invalid wav_b64 from audio-analyzer: {exc}") from exc
+                    if not raw_audio:
+                        raise HTTPException(502, "audio-analyzer returned empty wav_b64")
+                else:
+                    raw_audio = await _fetch_audio_url(raw_url)
             elif body.get("wav_b64"):
                 try:
                     raw_audio = base64.b64decode(str(body["wav_b64"]), validate=True)
@@ -1042,6 +1117,7 @@ def build_router(host: Any) -> APIRouter:
             device=req.device,
             language=req.language,
             variant=req.variant,
+            instruct=req.instruct,
         )
         vdir = _voices_root() / voice_id
         (vdir / "demo.wav").write_bytes(synth["wav_bytes"])
@@ -1102,6 +1178,7 @@ def build_router(host: Any) -> APIRouter:
         language: str,
         variant: str | None = None,
         mode: str = "base",
+        instruct: str | None = None,
         nfe_step: int = 32,
         speed: float = 1.0,
         cross_fade_duration: float = 0.15,
@@ -1150,6 +1227,8 @@ def build_router(host: Any) -> APIRouter:
             qwen_variant, qwen_entry = _resolve_qwen_variant(variant, mode)
             container_env = {"MODEL_PATH": f"/models/qwen-tts/{qwen_entry['filename']}"}
             payload["language"] = language
+            if instruct and instruct.strip():
+                payload["instruct"] = instruct.strip()
 
         t0 = time.perf_counter()
         if target_device == "gpu":
@@ -1237,6 +1316,7 @@ def build_router(host: Any) -> APIRouter:
             language=req.language,
             variant=req.variant,
             mode=req.mode,
+            instruct=req.instruct,
             nfe_step=req.nfe_step,
             speed=req.speed,
             cross_fade_duration=req.cross_fade_duration,
@@ -1262,6 +1342,80 @@ def build_router(host: Any) -> APIRouter:
             headers["X-Audio-Metrics"] = json.dumps(metrics)
 
         return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
+
+    @router.post("/adapt-text")
+    async def adapt_text(req: AdaptTextRequest, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        region_key = req.region.strip().lower()
+        if region_key not in ADAPT_TEXT_REGIONS:
+            raise HTTPException(
+                400,
+                f"Unsupported region {req.region!r}; supported: {list(ADAPT_TEXT_REGIONS)}",
+            )
+        if region_key == "neutral":
+            return {"text": req.text, "region": "neutral", "model": None}
+
+        active = _host.active_alias
+        if isinstance(active, str) and active and not active.startswith(("__audio__:", "audio:")):
+            model = active
+        else:
+            registry = _host.scan_registry()
+            candidates = [
+                alias
+                for alias in registry
+                if alias != "vision-sidecar" and not alias.startswith(("__audio__:", "audio:"))
+            ]
+            if not candidates:
+                raise HTTPException(503, "No chat model available for text adaptation")
+            model = candidates[0]
+
+        region_label = ADAPT_TEXT_REGIONS[region_key]
+        system_prompt = (
+            f"Rewrite the user's text naturally in {region_label}, using authentic local dialect, "
+            "vocabulary, and idioms where appropriate. Preserve the original meaning and natural "
+            "punctuation suitable for text-to-speech. Return ONLY the rewritten text with no "
+            "surrounding quotes, markdown, or commentary."
+        )
+        if req.style_note and req.style_note.strip():
+            system_prompt += f" Style note: {req.style_note.strip()}"
+
+        headers: dict[str, str] = {}
+        auth_header = request.headers.get("authorization")
+        if auth_header:
+            headers["Authorization"] = auth_header
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)
+            ) as client:
+                r = await client.post(
+                    "http://127.0.0.1:8000/v1/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": req.text},
+                        ],
+                        "temperature": 0.7,
+                    },
+                )
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, f"LLM chat completion unreachable: {exc}") from exc
+
+        if r.status_code >= 400:
+            raise HTTPException(r.status_code, r.text[:300])
+
+        data = r.json()
+        try:
+            adapted = str(data["choices"][0]["message"]["content"]).strip()
+        except (KeyError, IndexError, TypeError) as exc:
+            raise HTTPException(502, "Unexpected chat completion response format") from exc
+        if not adapted:
+            raise HTTPException(502, "LLM returned empty adapted text")
+
+        return {"text": adapted, "region": region_key, "model": model}
 
     @router.get("/f5/models")
     async def list_f5_models(request: Request):

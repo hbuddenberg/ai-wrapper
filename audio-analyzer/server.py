@@ -3,8 +3,11 @@ import io
 import math
 import re
 import subprocess
+import tempfile
 import threading
+from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 import numpy as np
 import soundfile as sf
@@ -15,6 +18,9 @@ from resemblyzer import VoiceEncoder, preprocess_wav
 from scipy.signal import resample_poly
 
 TARGET_SR = 16000
+YOUTUBE_HOSTS = frozenset(
+    {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
+)
 
 app = FastAPI(title="audio-analyzer", version="1.0.0")
 
@@ -241,6 +247,36 @@ class CompareResponse(BaseModel):
     gen_transcript: Optional[str] = None
 
 
+class ExtractYouTubeRequest(BaseModel):
+    url: str
+    start_s: float = 0.0
+    duration_s: float = 10.0
+
+
+class ExtractYouTubeResponse(BaseModel):
+    wav_b64: str
+    duration_s: float
+
+
+def _validate_youtube_url(url: str) -> str:
+    cleaned = url.strip()
+    parts = urlsplit(cleaned)
+    if parts.scheme.lower() not in ("http", "https"):
+        raise HTTPException(status_code=400, detail="URL scheme must be http or https")
+    host = (parts.hostname or "").lower()
+    if host not in YOUTUBE_HOSTS:
+        raise HTTPException(status_code=400, detail=f"Host {host!r} is not an allowed YouTube domain")
+    return cleaned
+
+
+def _validate_clip_window(start_s: float, duration_s: float) -> tuple[float, float]:
+    if not math.isfinite(start_s) or start_s < 0.0:
+        raise HTTPException(status_code=400, detail="start_s must be >= 0")
+    if not math.isfinite(duration_s) or duration_s < 1.0 or duration_s > 30.0:
+        raise HTTPException(status_code=400, detail="duration_s must be between 1.0 and 30.0")
+    return float(start_s), float(duration_s)
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     """Liveness check endpoint."""
@@ -286,3 +322,81 @@ def compare(req: CompareRequest) -> CompareResponse:
         wer=wer,
         gen_transcript=gen_transcript,
     )
+
+
+@app.post("/extract-youtube", response_model=ExtractYouTubeResponse)
+def extract_youtube(req: ExtractYouTubeRequest) -> ExtractYouTubeResponse:
+    """Download audio from a YouTube URL with yt-dlp and extract a 24kHz mono WAV clip."""
+    url = _validate_youtube_url(req.url)
+    start_s, duration_s = _validate_clip_window(req.start_s, req.duration_s)
+
+    with tempfile.TemporaryDirectory(prefix="yt-audio-") as tmpdir:
+        tmp_path = Path(tmpdir)
+        out_tmpl = str(tmp_path / "raw.%(ext)s")
+        try:
+            yt_proc = subprocess.run(
+                [
+                    "yt-dlp",
+                    "--no-playlist",
+                    "--no-warnings",
+                    "-f",
+                    "bestaudio",
+                    "-o",
+                    out_tmpl,
+                    url,
+                ],
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(status_code=502, detail="yt-dlp timed out downloading audio") from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=502, detail="yt-dlp binary not found") from exc
+
+        if yt_proc.returncode != 0:
+            err = yt_proc.stderr.decode("utf-8", errors="replace").strip()
+            status = 400 if "Unsupported URL" in err or "Video unavailable" in err else 502
+            raise HTTPException(status_code=status, detail=f"yt-dlp failed: {err[:300]}")
+
+        raw_file = next((p for p in tmp_path.iterdir() if p.name.startswith("raw.") and p.is_file()), None)
+        if raw_file is None:
+            raise HTTPException(status_code=502, detail="yt-dlp did not produce an audio file")
+
+        clip_path = tmp_path / "clip.wav"
+        try:
+            ff_proc = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-ss",
+                    str(start_s),
+                    "-t",
+                    str(duration_s),
+                    "-i",
+                    str(raw_file),
+                    "-ar",
+                    "24000",
+                    "-ac",
+                    "1",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(clip_path),
+                ],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(status_code=502, detail="ffmpeg timed out extracting clip") from exc
+
+        if ff_proc.returncode != 0 or not clip_path.is_file() or clip_path.stat().st_size == 0:
+            err = ff_proc.stderr.decode("utf-8", errors="replace").strip()
+            raise HTTPException(status_code=502, detail=f"ffmpeg failed: {err[:300]}")
+
+        clip_bytes = clip_path.read_bytes()
+        info = sf.info(io.BytesIO(clip_bytes))
+        return ExtractYouTubeResponse(
+            wav_b64=base64.b64encode(clip_bytes).decode("ascii"),
+            duration_s=round(float(info.duration), 3),
+        )
