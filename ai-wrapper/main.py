@@ -635,7 +635,7 @@ ENGINE_CACHE_HOST_DIR = os.getenv("ENGINE_CACHE_HOST_DIR", "")  # host path; req
 # Per-launch key the wrapper hands to AUTH_ENGINES (the engine's published host port
 # bypasses the wrapper). Random, never the client key; set by start_engine, cleared by stop_engine.
 _engine_key = ""
-_STRATA_SET_WORD = re.compile(r"[A-Za-z0-9_.-]+=\S*")
+_STRATA_SET_WORD = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*=\S*")
 
 
 def build_engine_command(entry: dict, engine_key: str = "") -> list[str]:
@@ -1250,40 +1250,45 @@ async def start_engine(entry: dict) -> None:
     await asyncio.sleep(VRAM_COOLDOWN_S)
     # Engines that require a key get a fresh random one per launch (independent of
     # WRAPPER_API_KEY, which must never reach an engine's argv/env).
-    _engine_key = secrets.token_urlsafe(32) if entry["engine"] in AUTH_ENGINES else ""
-    env_args = _engine_env_args(entry, _engine_key)  # raises before any podman run
+    try:
+        _engine_key = secrets.token_urlsafe(32) if entry["engine"] in AUTH_ENGINES else ""
+        env_args = _engine_env_args(entry, _engine_key)  # raises before any podman run
 
-    models_host = MODELS_HOST_DIR or "/models"
-    image = f"ghcr.io/{GH_USER}/{entry['engine']}:latest"
-    if ENGINE_PULL:
-        try:
-            await podman("pull", "--quiet", image, check=True, timeout=PODMAN_PULL_TIMEOUT_S)
-        except Exception as exc:
-            log.warning("Image pull failed for %s; using local image if present: %s", image, exc)
-    port = ENGINE_PORTS.get(entry["engine"])
-    run_args = [
-        "run", "-d",
-        "--name", ENGINE_CONTAINER,
-        "--network", ENGINE_NETWORK,
-        "--device", "nvidia.com/gpu=all",
-        # SELinux (enforcing on uCore): container_t is denied the nvidia device
-        # nodes (xserver_misc_device_t). label=disable lets the engine reach the GPU.
-        "--security-opt", "label=disable",
-    ]
-    if port:  # publish the engine on its dedicated host port (5121-5127)
-        run_args += ["-p", f"{port}:{ENGINE_PORT}"]
-    run_args += _engine_volume_args(entry["engine"])
-    for k, v in env_args.items():
-        run_args += ["-e", f"{k}={v}"]
-    if ENGINE_RAM_RESERVE_MB > 0:
-        total = _host_mem_total_mib()
-        if total and total > ENGINE_RAM_RESERVE_MB:
-            # cgroup cap: the engine cannot take more than the host minus the reserve
-            run_args += ["--memory", f"{total - ENGINE_RAM_RESERVE_MB}m"]
-        else:
-            log.warning("MemTotal unknown or below the reserve; ENGINE_RAM_RESERVE_MB cap not applied")
-    run_args += ["-v", f"{models_host}:/models:ro,z", image, *build_engine_command(entry, _engine_key)]
-    await podman(*run_args)
+        models_host = MODELS_HOST_DIR or "/models"
+        image = f"ghcr.io/{GH_USER}/{entry['engine']}:latest"
+        if ENGINE_PULL:
+            try:
+                await podman("pull", "--quiet", image, check=True, timeout=PODMAN_PULL_TIMEOUT_S)
+            except Exception as exc:
+                log.warning("Image pull failed for %s; using local image if present: %s", image, exc)
+        port = ENGINE_PORTS.get(entry["engine"])
+        run_args = [
+            "run", "-d",
+            "--name", ENGINE_CONTAINER,
+            "--network", ENGINE_NETWORK,
+            "--device", "nvidia.com/gpu=all",
+            # SELinux (enforcing on uCore): container_t is denied the nvidia device
+            # nodes (xserver_misc_device_t). label=disable lets the engine reach the GPU.
+            "--security-opt", "label=disable",
+        ]
+        if port:  # publish the engine on its dedicated host port (5121-5127)
+            run_args += ["-p", f"{port}:{ENGINE_PORT}"]
+        run_args += _engine_volume_args(entry["engine"])
+        for k, v in env_args.items():
+            run_args += ["-e", f"{k}={v}"]
+        if ENGINE_RAM_RESERVE_MB > 0:
+            total = _host_mem_total_mib()
+            if total and total > ENGINE_RAM_RESERVE_MB:
+                # cgroup cap: the engine cannot take more than the host minus the reserve
+                run_args += ["--memory", f"{total - ENGINE_RAM_RESERVE_MB}m"]
+            else:
+                log.warning("MemTotal unknown or below the reserve; ENGINE_RAM_RESERVE_MB cap not applied")
+        run_args += ["-v", f"{models_host}:/models:ro,z", image, *build_engine_command(entry, _engine_key)]
+        await podman(*run_args)
+    except BaseException:
+        # no engine is up: do not leave a key set for a container that never started
+        _engine_key = ""
+        raise
 
     timeout = float(entry["args"].get("load_timeout", DEFAULT_LOAD_TIMEOUT_S))
     loop = asyncio.get_running_loop()

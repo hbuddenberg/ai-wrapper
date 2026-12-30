@@ -415,7 +415,8 @@ def test_engine_volume_args_survives_unwritable_dir(monkeypatch, caplog):
 
 # --- STRATA_SET words must be KEY=VALUE (R3-004) ---------------------------------
 
-@pytest.mark.parametrize("bad", ["--mmap-experts", "mmap-experts", "=x", "a b=1"])
+@pytest.mark.parametrize("bad", ["--mmap-experts", "mmap-experts", "=x", "a b=1",
+                                 "--kv=q8", "-K=v", ".x=1"])
 def test_strata_extra_must_be_key_value(bad):
     entry = _entry("llama-strata", "q", "p.strata", args={"extra": ["kv=1", bad]})
     with pytest.raises(main.HTTPException) as ei:
@@ -425,8 +426,9 @@ def test_strata_extra_must_be_key_value(bad):
 
 def test_strata_extra_key_value_accepted():
     entry = _entry("llama-strata", "q", "p.strata",
-                   args={"extra": ["moe_cache_mib=2400", "a.b-c=", "threads=4"]})
-    assert main._engine_env_args(entry, "k")["STRATA_SET"] == "moe_cache_mib=2400 a.b-c= threads=4"
+                   args={"extra": ["moe_cache_mib=2400", "a.b-c=", "threads=4", "KV=q8", "a.b-c_d="]})
+    assert main._engine_env_args(entry, "k")["STRATA_SET"] == (
+        "moe_cache_mib=2400 a.b-c= threads=4 KV=q8 a.b-c_d=")
 
 
 def test_start_engine_rejects_bad_strata_extra_before_podman_run(monkeypatch):
@@ -490,6 +492,37 @@ def test_start_engine_bad_strata_extra_keeps_the_running_engine(monkeypatch):
         "STRATA_SET words must be KEY=VALUE without a leading '--'")
     assert log == []  # stop_engine and podman never called
     assert main.active_alias == "running" and main._engine_key == "old-key"
+
+
+@pytest.mark.parametrize("bad", ["--kv=q8", "-K=v", ".x=1"])
+def test_start_engine_rejects_dash_or_dot_led_strata_key_before_stop(monkeypatch, bad):
+    log = _patch_start_fakes(monkeypatch)
+    entry = _entry("llama-strata", "q", "p.strata", args={"extra": [bad]})
+    with pytest.raises(main.HTTPException) as ei:
+        asyncio.run(main.start_engine(entry))
+    assert ei.value.status_code == 503 and repr(bad) in ei.value.detail
+    assert log == []  # stop_engine and podman never called
+
+
+def test_start_engine_podman_run_failure_clears_engine_key(monkeypatch):
+    log = _patch_start_fakes(monkeypatch)
+    boom = RuntimeError("podman run boom")
+
+    async def failing_podman(*args, **kw):
+        log.append(args[0])
+        if args[0] == "run":
+            raise boom
+        return ""
+
+    monkeypatch.setattr(main, "podman", failing_podman)
+    monkeypatch.setattr(main, "active_alias", "running")
+    monkeypatch.setattr(main, "_engine_key", "")
+    with pytest.raises(RuntimeError) as ei:
+        asyncio.run(main.start_engine(_entry("llama-rstrata", "q", "m.gguf")))
+    assert ei.value is boom  # the original exception, unchanged
+    assert log == ["stop", "run"]
+    assert main._engine_key == ""
+    assert main.active_alias == "running"  # start_engine never sets it; acquire_engine does
 
 
 def test_start_engine_valid_strata_extra_still_stops_before_run(monkeypatch):
