@@ -39,7 +39,74 @@ AUDIO_PORT = 8080
 AUDIO_GPU_CONTAINER = "audio-gpu"
 AUDIO_CPU_CONTAINER = "audio-cpu"
 AUDIO_ANALYZER_CONTAINER = "audio-analyzer"
-AUDIO_MODELS = ("qwen-tts", "f5-spanish", "f5-en")
+F5_MODEL_CATALOG: dict[str, dict[str, str]] = {
+    "es": {
+        "lang": "es",
+        "label": "Spanish",
+        "repo": "jpgallegoar/F5-Spanish",
+        "arch": "F5TTS_v1_Base",
+        "ckpt": "model_1250000.safetensors",
+        "vocab": "vocab.txt",
+        "dir": "f5-spanish",
+    },
+    "en": {
+        "lang": "en",
+        "label": "English",
+        "repo": "SWivid/F5-TTS",
+        "arch": "F5TTS_v1_Base",
+        "ckpt": "F5TTS_v1_Base/model_1250000.safetensors",
+        "vocab": "F5TTS_v1_Base/vocab.txt",
+        "dir": "f5-en",
+    },
+    "de": {
+        "lang": "de",
+        "label": "German",
+        "repo": "aihpi/F5-TTS-German",
+        "arch": "F5TTS_Base",
+        "ckpt": "F5TTS_Base/model_420000.safetensors",
+        "vocab": "vocab.txt",
+        "dir": "f5-de",
+    },
+    "fr": {
+        "lang": "fr",
+        "label": "French",
+        "repo": "RASPIAUDIO/F5-French-MixedSpeakers-reduced",
+        "arch": "F5TTS_Base",
+        "ckpt": "model_last_reduced.pt",
+        "vocab": "vocab.txt",
+        "dir": "f5-fr",
+    },
+    "ja": {
+        "lang": "ja",
+        "label": "Japanese",
+        "repo": "Jmica/F5TTS",
+        "arch": "F5TTS_Base",
+        "ckpt": "JA_21999120/model_21999120.pt",
+        "vocab": "vocab.txt",
+        "dir": "f5-ja",
+    },
+    "ru": {
+        "lang": "ru",
+        "label": "Russian",
+        "repo": "Andreevai/f5-tts-russian-emotional",
+        "arch": "F5TTS_v1_Base",
+        "ckpt": "model.safetensors",
+        "vocab": "vocab.txt",
+        "dir": "f5-ru",
+    },
+}
+
+F5_LANGUAGE_MAP: dict[str, str] = {
+    "es": "f5-spanish",
+    "en": "f5-en",
+    "zh": "f5-en",
+    "de": "f5-de",
+    "fr": "f5-fr",
+    "ja": "f5-ja",
+    "ru": "f5-ru",
+}
+
+AUDIO_MODELS = ("qwen-tts", "f5-tts", "f5-spanish", "f5-en", "f5-de", "f5-fr", "f5-ja", "f5-ru")
 _VOICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -87,6 +154,9 @@ _analyzer_lock = asyncio.Lock()
 
 _gpu_audio_container_active: bool = False
 
+_f5_downloads: dict[str, dict[str, Any]] = {}
+_f5_download_tasks: dict[str, asyncio.Task[None]] = {}
+
 # Bound at registration time to main module so tests patching main.* work seamlessly.
 _host: Any = None
 
@@ -107,6 +177,134 @@ def _require_enabled() -> None:
 
 def _voices_root() -> Path:
     return VOICES_DIR
+
+
+def _models_root() -> Path:
+    if _host is not None and getattr(_host, "MODELS_DIR", None) is not None:
+        return Path(_host.MODELS_DIR)
+    return Path(os.getenv("MODELS_DIR", "/models"))
+
+
+def _normalize_source_lang(source_lang: str | None, language: str | None = None) -> str | None:
+    """Resolve source_lang/language into a faster-whisper language code or None for auto."""
+    raw = source_lang if source_lang is not None else language
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned or cleaned.lower() == "auto":
+        return None
+    return cleaned
+
+
+def _f5_catalog_by_dir(model_dir_name: str) -> dict[str, str] | None:
+    for entry in F5_MODEL_CATALOG.values():
+        if entry["dir"] == model_dir_name:
+            return entry
+    return None
+
+
+def _is_f5_pack_installed(pack_dir: Path, entry: dict[str, str]) -> bool:
+    """Return True if the F5 language pack has its checkpoint and vocab on disk."""
+    if not pack_dir.is_dir():
+        return False
+    meta_path = pack_dir / "meta.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            ckpt_rel = str(meta.get("ckpt") or entry["ckpt"])
+            vocab_rel = str(meta.get("vocab") or entry["vocab"])
+            return (pack_dir / ckpt_rel).is_file() and (pack_dir / vocab_rel).is_file()
+        except (OSError, json.JSONDecodeError):
+            return False
+    ckpt_candidates = (pack_dir / Path(entry["ckpt"]).name, pack_dir / entry["ckpt"])
+    vocab_candidates = (pack_dir / Path(entry["vocab"]).name, pack_dir / entry["vocab"])
+    has_ckpt = any(p.is_file() for p in ckpt_candidates) or any(pack_dir.glob("*.safetensors")) or any(pack_dir.glob("*.pt"))
+    has_vocab = any(p.is_file() for p in vocab_candidates)
+    return has_ckpt and has_vocab
+
+
+def _dir_size_mb(pack_dir: Path) -> float:
+    if not pack_dir.is_dir():
+        return 0.0
+    total = 0
+    for path in pack_dir.rglob("*"):
+        if path.is_file() and not path.name.endswith(".part"):
+            try:
+                total += path.stat().st_size
+            except OSError:
+                continue
+    return round(total / (1024.0 * 1024.0), 1)
+
+
+async def _stream_hf_file(client: httpx.AsyncClient, repo: str, remote_path: str, dest: Path) -> None:
+    """Download a single file from HuggingFace into dest via a .part temp file."""
+    url = f"https://huggingface.co/{repo}/resolve/main/{remote_path}"
+    part = dest.with_name(dest.name + ".part")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        async with client.stream("GET", url) as resp:
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HuggingFace returned HTTP {resp.status_code} for {remote_path}")
+            with part.open("wb") as fh:
+                async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
+                    fh.write(chunk)
+        os.replace(part, dest)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+
+
+async def _download_f5_pack(lang: str) -> None:
+    """Background task to download an F5 language pack (ckpt + vocab + meta.json)."""
+    entry = F5_MODEL_CATALOG[lang]
+    pack_dir = _models_root() / entry["dir"]
+    ckpt_name = Path(entry["ckpt"]).name
+    vocab_name = Path(entry["vocab"]).name
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=15.0),
+        ) as client:
+            await _stream_hf_file(client, entry["repo"], entry["ckpt"], pack_dir / ckpt_name)
+            await _stream_hf_file(client, entry["repo"], entry["vocab"], pack_dir / vocab_name)
+
+        meta_part = pack_dir / "meta.json.part"
+        meta_path = pack_dir / "meta.json"
+        meta_payload = {"arch": entry["arch"], "ckpt": ckpt_name, "vocab": vocab_name}
+        meta_part.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
+        os.replace(meta_part, meta_path)
+        _f5_downloads[lang] = {"downloading": False, "error": None}
+    except asyncio.CancelledError:
+        _f5_downloads[lang] = {"downloading": False, "error": "Download cancelled"}
+        raise
+    except Exception as exc:
+        log.warning("F5 pack download failed for %s: %s", lang, exc)
+        _f5_downloads[lang] = {"downloading": False, "error": str(exc)}
+    finally:
+        _f5_download_tasks.pop(lang, None)
+
+
+async def _unload_gpu_if_loaded(alias: str) -> None:
+    """Stop the active GPU engine if it is currently serving the given alias."""
+    if _host.active_alias != alias:
+        return
+    async with _host._guard:
+        while _host._swapping:
+            await _host._guard.wait_for(lambda: not _host._swapping)
+        if _host.active_alias != alias:
+            return
+        _host._swapping = True
+        try:
+            while _host._inflight > 0:
+                await _host._guard.wait()
+        except BaseException:
+            _host._swapping = False
+            _host._guard.notify_all()
+            raise
+    try:
+        await _host.stop_engine()
+    finally:
+        await _host._clear_swapping()
 
 
 def _validate_voice_id(voice_id: str) -> str:
@@ -511,6 +709,7 @@ class TranscribeRequest(BaseModel):
     wav_b64: str | None = None
     voice: str | None = None
     language: str | None = None
+    source_lang: str | None = None
 
 
 class CompareRequest(BaseModel):
@@ -569,6 +768,7 @@ def build_router(host: Any) -> APIRouter:
             voice_id = fields.get("voice_id") or _slugify_voice_id(name or "voice")
             ref_text = fields.get("ref_text") or ""
             language = fields.get("language") or None
+            source_lang = fields.get("source_lang")
         else:
             try:
                 body = await request.json()
@@ -580,6 +780,7 @@ def build_router(host: Any) -> APIRouter:
             voice_id = str(body.get("voice_id") or _slugify_voice_id(name or "voice"))
             ref_text = str(body.get("ref_text") or "")
             language = body.get("language")
+            source_lang = body.get("source_lang")
             if body.get("url"):
                 raw_audio = await _fetch_audio_url(str(body["url"]))
             elif body.get("wav_b64"):
@@ -594,12 +795,13 @@ def build_router(host: Any) -> APIRouter:
         norm_wav, duration_s = _normalize_wav_24k_mono(raw_audio)
 
         if not ref_text.strip():
+            tr_lang = _normalize_source_lang(source_lang, language)
             tr = await _call_analyzer(
                 "/transcribe",
-                {"wav_b64": base64.b64encode(norm_wav).decode("ascii"), "language": language},
+                {"wav_b64": base64.b64encode(norm_wav).decode("ascii"), "language": tr_lang},
             )
             ref_text = str(tr.get("text") or "").strip()
-            if not language:
+            if not language or str(language).strip().lower() == "auto":
                 language = tr.get("language")
 
         vdir = _voices_root() / voice_id
@@ -644,7 +846,8 @@ def build_router(host: Any) -> APIRouter:
             wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
         if not wav_b64:
             raise HTTPException(400, "Provide 'wav_b64' or 'voice'")
-        return await _call_analyzer("/transcribe", {"wav_b64": wav_b64, "language": req.language})
+        tr_lang = _normalize_source_lang(req.source_lang, req.language)
+        return await _call_analyzer("/transcribe", {"wav_b64": wav_b64, "language": tr_lang})
 
     @router.post("/compare")
     async def compare(req: CompareRequest, request: Request):
@@ -669,14 +872,34 @@ def build_router(host: Any) -> APIRouter:
 
         if req.model not in AUDIO_MODELS:
             raise HTTPException(400, f"Unsupported audio model {req.model!r}; available: {list(AUDIO_MODELS)}")
-        target_device = _resolve_device(req.model, req.device)
+
+        if req.model == "f5-tts":
+            lang_key = (req.language or "es").strip().lower()
+            target_model = F5_LANGUAGE_MAP.get(lang_key)
+            if not target_model:
+                raise HTTPException(
+                    400,
+                    f"Unsupported language {req.language!r} for f5-tts; supported: {sorted(F5_LANGUAGE_MAP)}",
+                )
+            entry = _f5_catalog_by_dir(target_model)
+            if entry is None or not _is_f5_pack_installed(_models_root() / target_model, entry):
+                dl_lang = entry["lang"] if entry else lang_key
+                raise HTTPException(
+                    400,
+                    f"F5 language pack for {lang_key!r} ({target_model}) is not installed; "
+                    f"download it via POST /v1/audio/f5/models/{dl_lang}/download",
+                )
+        else:
+            target_model = req.model
+
+        target_device = _resolve_device(target_model, req.device)
         meta, ref_wav_bytes = _load_voice(req.voice)
         ref_wav_b64 = base64.b64encode(ref_wav_bytes).decode("ascii")
         ref_text = str(meta.get("ref_text") or "")
 
-        image = _image_for_model(req.model)
+        image = _image_for_model(target_model)
         payload: dict[str, Any] = {
-            "model": req.model,
+            "model": target_model,
             "input": req.input,
             "ref_wav_b64": ref_wav_b64,
             "ref_text": ref_text,
@@ -684,12 +907,12 @@ def build_router(host: Any) -> APIRouter:
             "speed": req.speed,
             "cross_fade_duration": req.cross_fade_duration,
         }
-        if req.model == "qwen-tts":
+        if target_model == "qwen-tts":
             payload["language"] = req.language
 
         t0 = time.perf_counter()
         if target_device == "gpu":
-            alias = f"audio:{req.model}"
+            alias = f"audio:{target_model}"
 
             async def _start_gpu() -> None:
                 global _gpu_audio_container_active
@@ -697,7 +920,7 @@ def build_router(host: Any) -> APIRouter:
                     AUDIO_GPU_CONTAINER,
                     image,
                     gpu=True,
-                    label=f"GPU audio engine ({req.model})",
+                    label=f"GPU audio engine ({target_model})",
                 )
                 _gpu_audio_container_active = True
 
@@ -753,7 +976,7 @@ def build_router(host: Any) -> APIRouter:
             "X-Audio-Duration-S": f"{duration_s:.3f}",
             "X-Gen-Time-S": f"{gen_time_s:.3f}",
             "X-RTF": f"{rtf:.3f}",
-            "X-Audio-Model": req.model,
+            "X-Audio-Model": target_model,
             "X-Audio-Device": target_device,
         }
 
@@ -769,5 +992,95 @@ def build_router(host: Any) -> APIRouter:
             headers["X-Audio-Metrics"] = json.dumps(metrics)
 
         return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
+
+    @router.get("/f5/models")
+    async def list_f5_models(request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        root = _models_root()
+        models: list[dict[str, Any]] = []
+        for entry in F5_MODEL_CATALOG.values():
+            lang = entry["lang"]
+            pack_dir = root / entry["dir"]
+            installed = _is_f5_pack_installed(pack_dir, entry)
+            dl_state = _f5_downloads.get(lang, {})
+            models.append(
+                {
+                    "lang": lang,
+                    "label": entry["label"],
+                    "repo": entry["repo"],
+                    "dir": entry["dir"],
+                    "installed": installed,
+                    "size_mb": _dir_size_mb(pack_dir) if installed else 0.0,
+                    "downloading": bool(dl_state.get("downloading", False)),
+                    "error": dl_state.get("error"),
+                }
+            )
+        return {"models": models}
+
+    @router.post("/f5/models/{lang}/download")
+    async def download_f5_model(lang: str, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        key = lang.strip().lower()
+        entry = F5_MODEL_CATALOG.get(key)
+        if entry is None:
+            raise HTTPException(404, f"Unknown F5 language pack: {lang!r}")
+
+        dl_state = _f5_downloads.get(key, {})
+        if dl_state.get("downloading"):
+            return JSONResponse(
+                {
+                    "status": "downloading",
+                    "lang": key,
+                    "dir": entry["dir"],
+                    "repo": entry["repo"],
+                    "downloading": True,
+                    "error": dl_state.get("error"),
+                },
+                status_code=202,
+            )
+
+        _f5_downloads[key] = {"downloading": True, "error": None}
+        task = asyncio.create_task(_download_f5_pack(key))
+        _f5_download_tasks[key] = task
+        return JSONResponse(
+            {
+                "status": "downloading",
+                "lang": key,
+                "dir": entry["dir"],
+                "repo": entry["repo"],
+                "downloading": True,
+                "error": None,
+            },
+            status_code=202,
+        )
+
+    @router.delete("/f5/models/{lang}")
+    async def delete_f5_model(lang: str, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        key = lang.strip().lower()
+        entry = F5_MODEL_CATALOG.get(key)
+        if entry is None:
+            raise HTTPException(404, f"Unknown F5 language pack: {lang!r}")
+
+        task = _f5_download_tasks.pop(key, None)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        await _unload_gpu_if_loaded(f"audio:{entry['dir']}")
+
+        pack_dir = _models_root() / entry["dir"]
+        if not pack_dir.exists():
+            _f5_downloads.pop(key, None)
+            raise HTTPException(404, f"F5 language pack {key!r} is not installed")
+        shutil.rmtree(pack_dir)
+        _f5_downloads.pop(key, None)
+        return {"status": "deleted", "lang": key, "dir": entry["dir"]}
 
     return router

@@ -33,12 +33,15 @@ def _make_wav_bytes(duration_s: float = 0.1, sr: int = 16000, channels: int = 1)
 @pytest.fixture(autouse=True)
 def reset_audio_state(tmp_path, monkeypatch):
     monkeypatch.setattr(audio, "VOICES_DIR", tmp_path / "voices")
+    monkeypatch.setattr(main, "MODELS_DIR", tmp_path / "models")
     monkeypatch.setattr(audio, "AUDIO_ENABLED", True)
     monkeypatch.setattr(audio, "_cpu_tts_started", False)
     monkeypatch.setattr(audio, "_cpu_tts_last_used", None)
     monkeypatch.setattr(audio, "_analyzer_started", False)
     monkeypatch.setattr(audio, "_analyzer_last_used", None)
     monkeypatch.setattr(audio, "_gpu_audio_container_active", False)
+    monkeypatch.setattr(audio, "_f5_downloads", {})
+    monkeypatch.setattr(audio, "_f5_download_tasks", {})
     monkeypatch.setattr(main, "active_alias", None)
     monkeypatch.setattr(main, "_inflight", 0)
     monkeypatch.setattr(main, "_swapping", False)
@@ -263,3 +266,195 @@ def test_audio_compare_endpoint(monkeypatch):
     data = r.json()
     assert data["speaker_similarity"] == 0.88
     assert data["wer"] == 0.0
+
+
+def test_f5_models_list_download_and_delete(monkeypatch, tmp_path):
+    models_root = tmp_path / "models"
+    es_dir = models_root / "f5-spanish"
+    es_dir.mkdir(parents=True)
+    (es_dir / "model_1250000.safetensors").write_bytes(b"x" * 1024)
+    (es_dir / "vocab.txt").write_text("a\nb\n", encoding="utf-8")
+
+    podman_calls = []
+
+    async def fake_podman(*args, timeout=None):
+        podman_calls.append(args)
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+
+    class FakeStreamResp:
+        def __init__(self, payload: bytes):
+            self.status_code = 200
+            self._payload = payload
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aiter_bytes(self, chunk_size: int = 1024):
+            yield self._payload
+
+    class FakeDownloadClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, method, url, **kwargs):
+            assert method == "GET"
+            if url.endswith("vocab.txt"):
+                return FakeStreamResp(b"vocab-data")
+            return FakeStreamResp(b"ckpt-data" * 100)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    # 1. List catalog: es installed (legacy layout without meta.json), others not installed
+    listed = client.get("/v1/audio/f5/models")
+    assert listed.status_code == 200
+    items = {m["lang"]: m for m in listed.json()["models"]}
+    assert set(items.keys()) == {"es", "en", "de", "fr", "ja", "ru"}
+    assert items["es"]["installed"] is True
+    assert items["es"]["dir"] == "f5-spanish"
+    assert items["de"]["installed"] is False
+    assert items["de"]["downloading"] is False
+
+    # 2. Unknown lang -> 404
+    assert client.post("/v1/audio/f5/models/xx/download").status_code == 404
+
+    # 3. Download German pack -> 202, writes ckpt + vocab + meta.json
+    with patch.object(audio.httpx, "AsyncClient", FakeDownloadClient):
+        dl = client.post("/v1/audio/f5/models/de/download")
+        assert dl.status_code == 202
+        assert dl.json()["lang"] == "de"
+
+    de_dir = models_root / "f5-de"
+    assert (de_dir / "model_420000.safetensors").is_file()
+    assert (de_dir / "vocab.txt").read_bytes() == b"vocab-data"
+    meta = json.loads((de_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta == {"arch": "F5TTS_Base", "ckpt": "model_420000.safetensors", "vocab": "vocab.txt"}
+
+    listed2 = client.get("/v1/audio/f5/models")
+    items2 = {m["lang"]: m for m in listed2.json()["models"]}
+    assert items2["de"]["installed"] is True
+    assert items2["de"]["downloading"] is False
+    assert items2["de"]["error"] is None
+
+    # 4. Delete German pack while audio-gpu is loaded on it -> stops container & removes dir
+    monkeypatch.setattr(main, "active_alias", "audio:f5-de")
+    monkeypatch.setattr(audio, "_gpu_audio_container_active", True)
+    deleted = client.delete("/v1/audio/f5/models/de")
+    assert deleted.status_code == 200
+    assert not de_dir.exists()
+    assert main.active_alias is None
+    assert any("stop" in c and audio.AUDIO_GPU_CONTAINER in c for c in podman_calls)
+    assert client.delete("/v1/audio/f5/models/de").status_code == 404
+
+
+def test_f5_tts_language_routing_and_missing_pack_400(monkeypatch, tmp_path):
+    models_root = tmp_path / "models"
+    de_dir = models_root / "f5-de"
+    de_dir.mkdir(parents=True)
+    (de_dir / "model_420000.safetensors").write_bytes(b"ckpt")
+    (de_dir / "vocab.txt").write_text("a\n", encoding="utf-8")
+    (de_dir / "meta.json").write_text(
+        json.dumps({"arch": "F5TTS_Base", "ckpt": "model_420000.safetensors", "vocab": "vocab.txt"}),
+        encoding="utf-8",
+    )
+
+    gen_wav = _make_wav_bytes(0.1, sr=24000, channels=1)
+    seen_payloads = []
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        seen_payloads.append(kwargs.get("json"))
+        return httpx.Response(
+            200,
+            content=gen_wav,
+            headers={"X-Audio-Duration-S": "0.100", "X-Gen-Time-S": "0.020", "X-RTF": "0.200"},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "v1", "wav_b64": wav_b64, "ref_text": "hallo"},
+    ).status_code == 201
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        # Missing pack (fr) -> clear 400
+        missing = client.post(
+            "/v1/audio/speech",
+            json={"model": "f5-tts", "language": "fr", "voice": "v1", "input": "bonjour"},
+        )
+        assert missing.status_code == 400
+        assert "not installed" in missing.json()["detail"]
+
+        # Installed pack (de) -> routes to f5-de
+        ok = client.post(
+            "/v1/audio/speech",
+            json={"model": "f5-tts", "language": "de", "voice": "v1", "input": "hallo welt"},
+        )
+        assert ok.status_code == 200
+        assert ok.headers["x-audio-model"] == "f5-de"
+        assert main.active_alias == "audio:f5-de"
+        assert seen_payloads[-1]["model"] == "f5-de"
+
+
+def test_source_lang_auto_maps_to_none(monkeypatch):
+    seen_transcribe_langs = []
+
+    async def fake_podman(*args, timeout=None):
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        assert url.endswith("/transcribe")
+        seen_transcribe_langs.append(kwargs["json"].get("language"))
+        return httpx.Response(
+            200,
+            json={"text": "bonjour", "language": "fr", "duration_s": 0.1},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        client = TestClient(main.app, raise_server_exceptions=False)
+        r1 = client.post(
+            "/v1/audio/voices",
+            json={"voice_id": "v_auto", "wav_b64": wav_b64, "source_lang": "auto"},
+        )
+        assert r1.status_code == 201
+        assert r1.json()["language"] == "fr"
+
+        r2 = client.post(
+            "/v1/audio/transcribe",
+            json={"wav_b64": wav_b64, "source_lang": "auto"},
+        )
+        assert r2.status_code == 200
+
+        r3 = client.post(
+            "/v1/audio/transcribe",
+            json={"wav_b64": wav_b64, "source_lang": "de"},
+        )
+        assert r3.status_code == 200
+
+    assert seen_transcribe_langs == [None, None, "de"]

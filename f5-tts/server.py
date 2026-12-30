@@ -1,12 +1,14 @@
 import base64
 import gc
 import io
+import json
 import os
+import re
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Optional
 
 import soundfile as sf
 import torch
@@ -26,6 +28,20 @@ torchaudio.load = _soundfile_load
 
 MODELS_DIR = Path(os.environ.get("F5_MODELS_DIR", "/models"))
 
+LANGUAGE_TO_DIR = {
+    "es": "f5-spanish",
+    "en": "f5-en",
+    "zh": "f5-en",
+    "de": "f5-de",
+    "fr": "f5-fr",
+    "ja": "f5-ja",
+    "ru": "f5-ru",
+}
+_SAFE_MODEL_DIR_RE = re.compile(r"^f5-[a-z0-9-]+$")
+DEFAULT_ARCH = "F5TTS_v1_Base"
+DEFAULT_CKPT = "model_1250000.safetensors"
+DEFAULT_VOCAB = "vocab.txt"
+
 app = FastAPI(title="f5-tts", version="1.0.0")
 
 _model_lock = threading.Lock()
@@ -33,36 +49,66 @@ _loaded_model_name: Optional[str] = None
 _tts_instance: Optional[F5TTS] = None
 
 
-def _resolve_model_files(model_name: str) -> tuple[str, str]:
-    """Return (ckpt_file, vocab_file) for the requested model name."""
-    if model_name == "f5-spanish":
-        ckpt = MODELS_DIR / "f5-spanish" / "model_1250000.safetensors"
-        vocab = MODELS_DIR / "f5-spanish" / "vocab.txt"
-        if not ckpt.is_file() or not vocab.is_file():
-            raise HTTPException(
-                status_code=500,
-                detail=f"Missing f5-spanish model files at {MODELS_DIR / 'f5-spanish'}",
-            )
-        return str(ckpt), str(vocab)
-
-    if model_name == "f5-en":
-        en_dir = MODELS_DIR / "f5-en"
-        if en_dir.is_dir():
-            safetensors = sorted(en_dir.glob("*.safetensors"))
-            pts = sorted(en_dir.glob("*.pt"))
-            ckpt_path = safetensors[0] if safetensors else (pts[0] if pts else None)
-            vocab_path = en_dir / "vocab.txt"
-            if ckpt_path is not None:
-                return str(ckpt_path), str(vocab_path) if vocab_path.is_file() else ""
-        return "", ""
-
+def _resolve_model_dir_name(model_name: str, language: Optional[str] = None) -> str:
+    """Resolve a requested model name (+ optional language) to a /models/<dir> name."""
+    if model_name == "f5-tts":
+        lang = (language or "es").strip().lower()
+        target = LANGUAGE_TO_DIR.get(lang)
+        if not target:
+            raise HTTPException(status_code=400, detail=f"Unsupported language for f5-tts: {language!r}")
+        return target
+    if _SAFE_MODEL_DIR_RE.match(model_name):
+        return model_name
     raise HTTPException(status_code=400, detail=f"Unsupported model: {model_name}")
 
 
-def _get_or_load_model(model_name: str) -> F5TTS:
-    """Return cached F5TTS instance, swapping models on CUDA if the model name changed."""
+def _resolve_inside(model_dir: Path, rel_path: str) -> Path:
+    """Resolve a relative path inside model_dir, rejecting path traversal."""
+    root = model_dir.resolve()
+    candidate = (model_dir / rel_path).resolve()
+    if candidate != root and root not in candidate.parents:
+        raise HTTPException(status_code=400, detail=f"Invalid model file path: {rel_path!r}")
+    return candidate
+
+
+def _resolve_model_files(model_dir_name: str) -> tuple[str, str, str]:
+    """Return (arch, ckpt_file, vocab_file) for the resolved model directory."""
+    model_dir = MODELS_DIR / model_dir_name
+    if not model_dir.is_dir():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Model {model_dir_name!r} is not installed at {model_dir}",
+        )
+
+    arch = DEFAULT_ARCH
+    ckpt_rel = DEFAULT_CKPT
+    vocab_rel = DEFAULT_VOCAB
+
+    meta_path = model_dir / "meta.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=500, detail=f"Invalid meta.json in {model_dir}: {exc}") from exc
+        arch = str(meta.get("arch") or DEFAULT_ARCH)
+        ckpt_rel = str(meta.get("ckpt") or DEFAULT_CKPT)
+        vocab_rel = str(meta.get("vocab") or DEFAULT_VOCAB)
+
+    ckpt_path = _resolve_inside(model_dir, ckpt_rel)
+    vocab_path = _resolve_inside(model_dir, vocab_rel)
+    if not ckpt_path.is_file() or not vocab_path.is_file():
+        raise HTTPException(
+            status_code=500,
+            detail=f"Missing model files for {model_dir_name!r} at {model_dir}",
+        )
+    return arch, str(ckpt_path), str(vocab_path)
+
+
+def _get_or_load_model(model_name: str, language: Optional[str] = None) -> F5TTS:
+    """Return cached F5TTS instance, swapping models on CUDA if the resolved model changed."""
     global _loaded_model_name, _tts_instance
-    if _tts_instance is not None and _loaded_model_name == model_name:
+    resolved_dir = _resolve_model_dir_name(model_name, language)
+    if _tts_instance is not None and _loaded_model_name == resolved_dir:
         return _tts_instance
 
     if _tts_instance is not None:
@@ -73,20 +119,21 @@ def _get_or_load_model(model_name: str) -> F5TTS:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    ckpt_file, vocab_file = _resolve_model_files(model_name)
+    arch, ckpt_file, vocab_file = _resolve_model_files(resolved_dir)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     _tts_instance = F5TTS(
-        model="F5TTS_v1_Base",
+        model=arch,
         ckpt_file=ckpt_file,
         vocab_file=vocab_file,
         device=device,
     )
-    _loaded_model_name = model_name
+    _loaded_model_name = resolved_dir
     return _tts_instance
 
 
 class SpeechRequest(BaseModel):
-    model: Literal["f5-spanish", "f5-en"] = "f5-spanish"
+    model: str = "f5-spanish"
+    language: Optional[str] = None
     input: str = Field(..., min_length=1)
     ref_wav_b64: str = Field(..., min_length=1)
     ref_text: str = ""
@@ -119,7 +166,7 @@ def synthesize_speech(req: SpeechRequest) -> Response:
             tmp_path = tmp.name
 
         with _model_lock:
-            tts = _get_or_load_model(req.model)
+            tts = _get_or_load_model(req.model, req.language)
             t0 = time.perf_counter()
             wav, sr, _ = tts.infer(
                 ref_file=tmp_path,
