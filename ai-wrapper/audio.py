@@ -1278,7 +1278,7 @@ def _parse_multipart_voice(content_type: str, body: bytes) -> tuple[bytes, dict[
 
 
 def _resolve_device(model: str, device: str) -> str:
-    if model in ENGINE_MODEL_DIRS:
+    if model in ENGINE_MODEL_DIRS or model.startswith("f5-"):
         if device in ("auto", "gpu"):
             return "gpu"
         if device == "cpu":
@@ -1440,6 +1440,8 @@ class SpeechRequest(BaseModel):
     cfg_weight: float | None = Field(default=None, ge=0.0, le=1.0)
     temperature: float | None = Field(default=None, gt=0.0, le=2.0)
     top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+    seed: int | None = None
+    use_ref_text: bool = True
     analyze: bool = False
 
 
@@ -1938,6 +1940,8 @@ def build_router(host: Any) -> APIRouter:
         cfg_weight: float | None = None,
         temperature: float | None = None,
         top_p: float | None = None,
+        seed: int | None = None,
+        use_ref_text: bool = True,
     ) -> dict[str, Any]:
         global _gpu_audio_container_active, _cpu_tts_started, _cpu_tts_last_used
         engine_id = _engine_for_model(model)
@@ -2023,7 +2027,10 @@ def build_router(host: Any) -> APIRouter:
             meta, ref_wav_bytes = _load_voice(voice_id.strip())
             ref_wav_b64 = base64.b64encode(ref_wav_bytes).decode("ascii")
             payload["ref_wav_b64"] = ref_wav_b64
-            payload["ref_text"] = str(meta.get("ref_text") or "")
+            if target_model.startswith("f5-") and not use_ref_text:
+                payload["ref_text"] = ""
+            else:
+                payload["ref_text"] = str(meta.get("ref_text") or "")
             if target_model in ENGINE_MODEL_DIRS:
                 payload["language"] = language
                 payload["speed"] = speed
@@ -2039,6 +2046,7 @@ def build_router(host: Any) -> APIRouter:
             ("cfg_weight", cfg_weight, frozenset({"chatterbox"})),
             ("temperature", temperature, frozenset({"chatterbox", "fish-s2", "qwen-tts"})),
             ("top_p", top_p, frozenset({"fish-s2", "qwen-tts"})),
+            ("seed", seed, frozenset({"zonos3"})),
         ):
             if param_val is not None and target_engine in allowed_engines:
                 payload[param_name] = param_val
@@ -2154,6 +2162,8 @@ def build_router(host: Any) -> APIRouter:
             cfg_weight=req.cfg_weight,
             temperature=req.temperature,
             top_p=req.top_p,
+            seed=req.seed,
+            use_ref_text=req.use_ref_text,
         )
         wav_bytes = synth["wav_bytes"]
         headers = {

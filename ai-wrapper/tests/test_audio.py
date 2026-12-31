@@ -1566,9 +1566,9 @@ def test_cosyvoice_cpu_device_rejected(monkeypatch, tmp_path):
         audio._resolve_device("cosyvoice", "cpu")
     assert exc.value.status_code == 400
     assert exc.value.detail == "cosyvoice runs on GPU only; use device 'auto' or 'gpu'"
-    # Preserve: existing engines keep previous device resolution.
+    # Preserve: qwen-tts keeps CPU device resolution.
     assert audio._resolve_device("qwen-tts", "auto") == "cpu"
-    assert audio._resolve_device("f5-spanish", "cpu") == "cpu"
+    assert audio._resolve_device("qwen-tts", "cpu") == "cpu"
 
     client, seen, fake_post = _new_engine_setup(monkeypatch, tmp_path, install_dirs=("cosyvoice",))
     with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
@@ -2013,3 +2013,125 @@ def test_speech_forwards_advanced_params_per_engine(monkeypatch, tmp_path):
         "/v1/audio/speech",
         json={"model": "chatterbox", "voice": "adv-v1", "input": "hola", "cfg_weight": 1.5},
     ).status_code == 422
+
+
+def test_f5_use_ref_text_false_sends_empty_ref_text(monkeypatch, tmp_path):
+    f5_dir = tmp_path / "models" / "f5-spanish"
+    f5_dir.mkdir(parents=True)
+    (f5_dir / "model_1250000.safetensors").write_bytes(b"w")
+    (f5_dir / "vocab.txt").write_text("a\n", encoding="utf-8")
+
+    gen_wav = _make_wav_bytes(0.25, sr=24000, channels=1)
+    sent_payloads = []
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        if url.endswith("/v1/audio/speech"):
+            sent_payloads.append(kwargs["json"])
+            return httpx.Response(200, content=gen_wav, request=httpx.Request("POST", url))
+        return httpx.Response(200, json={"status": "ok"}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+    monkeypatch.setattr(main, "active_alias", None)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "f5-reftext-v1", "wav_b64": wav_b64, "ref_text": "hola mundo"},
+    ).status_code == 201
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r_omit = client.post(
+            "/v1/audio/speech",
+            json={"model": "f5-tts", "voice": "f5-reftext-v1", "input": "prueba", "use_ref_text": False},
+        )
+        assert r_omit.status_code == 200
+        assert sent_payloads[-1]["ref_text"] == ""
+
+        r_default = client.post(
+            "/v1/audio/speech",
+            json={"model": "f5-tts", "voice": "f5-reftext-v1", "input": "prueba"},
+        )
+        assert r_default.status_code == 200
+        assert sent_payloads[-1]["ref_text"] == "hola mundo"
+
+
+def test_zonos3_forwards_seed(monkeypatch, tmp_path):
+    zdir = tmp_path / "models" / "zonos3"
+    zdir.mkdir(parents=True)
+    (zdir / "config.json").write_text("{}", encoding="utf-8")
+
+    f5_dir = tmp_path / "models" / "f5-spanish"
+    f5_dir.mkdir(parents=True)
+    (f5_dir / "model_1250000.safetensors").write_bytes(b"w")
+    (f5_dir / "vocab.txt").write_text("a\n", encoding="utf-8")
+
+    gen_wav = _make_wav_bytes(0.25, sr=24000, channels=1)
+    sent_payloads = []
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        if url.endswith("/v1/audio/speech"):
+            sent_payloads.append(kwargs["json"])
+            return httpx.Response(200, content=gen_wav, request=httpx.Request("POST", url))
+        return httpx.Response(200, json={"status": "ok"}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+    monkeypatch.setattr(main, "active_alias", None)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "z-seed-v1", "wav_b64": wav_b64, "ref_text": "hola"},
+    ).status_code == 201
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r_z = client.post(
+            "/v1/audio/speech",
+            json={"model": "zonos3", "voice": "z-seed-v1", "input": "hola", "seed": 42},
+        )
+        assert r_z.status_code == 200
+        assert sent_payloads[-1]["seed"] == 42
+
+        r_f5 = client.post(
+            "/v1/audio/speech",
+            json={"model": "f5-tts", "voice": "z-seed-v1", "input": "hola", "seed": 42},
+        )
+        assert r_f5.status_code == 200
+        assert "seed" not in sent_payloads[-1]
+
+
+def test_f5_cpu_device_rejected(monkeypatch, tmp_path):
+    assert audio._resolve_device("f5-spanish", "auto") == "gpu"
+    with pytest.raises(audio.HTTPException) as exc:
+        audio._resolve_device("f5-spanish", "cpu")
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "f5-spanish runs on GPU only; use device 'auto' or 'gpu'"
+
+    f5_dir = tmp_path / "models" / "f5-spanish"
+    f5_dir.mkdir(parents=True)
+    (f5_dir / "model_1250000.safetensors").write_bytes(b"w")
+    (f5_dir / "vocab.txt").write_text("a\n", encoding="utf-8")
+
+    client, seen, fake_post = _new_engine_setup(monkeypatch, tmp_path)
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r = client.post(
+            "/v1/audio/speech",
+            json={"model": "f5-tts", "voice": "ne-v", "input": "hola", "device": "cpu"},
+        )
+    assert r.status_code == 400
+    assert r.json()["detail"] == "f5-spanish runs on GPU only; use device 'auto' or 'gpu'"
+    assert seen == []
+    assert main.active_alias is None
