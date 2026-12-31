@@ -198,12 +198,14 @@ AUDIO_MODELS = (
     "chatterbox",
     "fish-openaudio",
     "cosyvoice",
+    "zonos3",
 )
 # GPU-only voice-clone engines whose weights live under <models_root>/<dir>.
 ENGINE_MODEL_DIRS: dict[str, str] = {
     "chatterbox": "chatterbox",
     "fish-openaudio": "fish-tts",
     "cosyvoice": "cosyvoice",
+    "zonos3": "zonos3",
 }
 _VOICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -240,6 +242,7 @@ AUDIO_ANALYZER_IMAGE: str = os.getenv("AUDIO_ANALYZER_IMAGE", "localhost/audio-a
 CHATTERBOX_IMAGE: str = os.getenv("CHATTERBOX_IMAGE", "localhost/chatterbox:gpu")
 FISH_TTS_IMAGE: str = os.getenv("FISH_TTS_IMAGE", "localhost/fish-tts:gpu")
 COSYVOICE_IMAGE: str = os.getenv("COSYVOICE_IMAGE", "localhost/cosyvoice:gpu")
+ZONOS3_IMAGE: str = os.getenv("ZONOS3_IMAGE", "localhost/zonos3:gpu")
 
 # Declarative engine/capability registry (Local TTS Studio provider pattern).
 # Insertion order is the stable response order of GET /v1/audio/engines.
@@ -282,6 +285,13 @@ AUDIO_ENGINE_PROFILES: dict[str, dict[str, Any]] = {
         "capabilities": frozenset({"voice_clone"}),
         "image": COSYVOICE_IMAGE,
         "notes": None,
+    },
+    "zonos3": {
+        "label": "ZONOS3-Mini",
+        "device": "gpu",
+        "capabilities": frozenset({"voice_clone"}),
+        "image": ZONOS3_IMAGE,
+        "notes": "Apache-2.0 · 800M totales / ~100M activos · 43 idiomas · 44.1 kHz",
     },
 }
 

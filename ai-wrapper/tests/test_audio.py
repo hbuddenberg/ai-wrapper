@@ -1292,7 +1292,7 @@ def test_audio_engines_endpoint_lists_profiles_and_requires_auth(monkeypatch, tm
     r = client.get("/v1/audio/engines")
     assert r.status_code == 200
     engines = r.json()["engines"]
-    assert [e["id"] for e in engines] == ["qwen-tts", "f5-tts", "chatterbox", "fish-openaudio", "cosyvoice"]
+    assert [e["id"] for e in engines] == ["qwen-tts", "f5-tts", "chatterbox", "fish-openaudio", "cosyvoice", "zonos3"]
     by_id = {e["id"]: e for e in engines}
     for e in engines:
         assert sorted(e) == ["capabilities", "device", "id", "image", "installed", "label", "modes", "notes"]
@@ -1592,3 +1592,54 @@ def test_engines_reports_new_engine_installed_when_dir_has_file(monkeypatch, tmp
     assert by_id["chatterbox"]["installed"] is True
     assert by_id["cosyvoice"]["installed"] is False
     assert by_id["fish-openaudio"]["installed"] is False
+
+
+def test_zonos3_routes_to_gpu_with_voice_payload(monkeypatch, tmp_path):
+    zdir = tmp_path / "models" / "zonos3"
+    zdir.mkdir(parents=True)
+    (zdir / "config.json").write_text("{}", encoding="utf-8")
+    gen_wav = _make_wav_bytes(0.25, sr=24000, channels=1)
+    podman_calls = []
+    sent_payloads = []
+
+    async def fake_podman(*args, timeout=None):
+        podman_calls.append(args)
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        if url.endswith("/v1/audio/speech"):
+            sent_payloads.append(kwargs["json"])
+            return httpx.Response(
+                200,
+                content=gen_wav,
+                headers={"X-Audio-Duration-S": "0.250"},
+                request=httpx.Request("POST", url),
+            )
+        return httpx.Response(200, json={"text": "hola"}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+    monkeypatch.setattr(main, "active_alias", None)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "z-v1", "wav_b64": wav_b64, "ref_text": "hola"},
+    ).status_code == 201
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r = client.post(
+            "/v1/audio/speech",
+            json={"model": "zonos3", "voice": "z-v1", "input": "hola", "language": "es"},
+        )
+
+    assert r.status_code == 200
+    assert r.headers["x-audio-model"] == "zonos3"
+    assert main.active_alias == "audio:zonos3"
+    body = sent_payloads[0]
+    assert body["ref_wav_b64"] and body["ref_text"] == "hola" and body["language"] == "es"
+    gpu_runs = [c for c in podman_calls if c and c[0] == "run" and audio.AUDIO_GPU_CONTAINER in c]
+    assert any("localhost/zonos3:gpu" in a for a in gpu_runs[0])
