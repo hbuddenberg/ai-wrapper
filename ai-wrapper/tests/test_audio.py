@@ -1293,7 +1293,7 @@ def test_audio_engines_endpoint_lists_profiles_and_requires_auth(monkeypatch, tm
     r = client.get("/v1/audio/engines")
     assert r.status_code == 200
     engines = r.json()["engines"]
-    assert [e["id"] for e in engines] == ["qwen-tts", "f5-tts", "chatterbox", "fish-openaudio", "cosyvoice", "zonos3"]
+    assert [e["id"] for e in engines] == ["qwen-tts", "f5-tts", "chatterbox", "fish-openaudio", "cosyvoice", "zonos3", "fish-s2"]
     by_id = {e["id"]: e for e in engines}
     for e in engines:
         assert sorted(e) == ["capabilities", "device", "id", "image", "installed", "label", "modes", "notes"]
@@ -1313,7 +1313,10 @@ def test_audio_engines_endpoint_lists_profiles_and_requires_auth(monkeypatch, tm
     assert by_id["fish-openaudio"]["label"] == "Fish Audio / OpenAudio"
     assert "24 GB" in by_id["fish-openaudio"]["notes"]
     assert by_id["cosyvoice"]["label"] == "CosyVoice 3"
-    for eid in ("chatterbox", "fish-openaudio", "cosyvoice"):
+    assert by_id["fish-s2"]["label"] == "Fish S2-Pro (GGUF)"
+    assert by_id["fish-s2"]["image"] == audio.FISH_S2_IMAGE
+    assert "s2.cpp" in by_id["fish-s2"]["notes"]
+    for eid in ("chatterbox", "fish-openaudio", "cosyvoice", "fish-s2"):
         assert by_id[eid]["capabilities"] == ["voice_clone"]
         assert by_id[eid]["device"] == "gpu"
         assert by_id[eid]["installed"] is False
@@ -1804,3 +1807,209 @@ def test_clips_crud_and_full_recipe_metadata(monkeypatch, tmp_path):
     assert deleted.status_code == 200
     assert not (tmp_path / "voices" / "_clips" / "hero").exists()
     assert client.get(f"/v1/audio/clips/{cid}/audio").status_code == 404
+
+
+def test_audio_presets_endpoint_and_auth(monkeypatch):
+    client = TestClient(main.app, raise_server_exceptions=False)
+    r = client.get("/v1/audio/presets")
+    assert r.status_code == 200
+    presets = r.json()["presets"]
+    assert [p["id"] for p in presets] == [
+        "cosyvoice-emotion",
+        "f5-latam",
+        "qwen-multilingual",
+        "chatterbox-expressive",
+        "zonos3-hq",
+        "fish-s2-gguf",
+    ]
+    by_id = {p["id"]: p for p in presets}
+    assert by_id["cosyvoice-emotion"]["model"] == "cosyvoice"
+    assert by_id["cosyvoice-emotion"]["instruct"] == "Habla con mucha alegría y energía."
+    assert by_id["f5-latam"]["nfe_step"] == 24
+    assert by_id["f5-latam"]["cfg_strength"] == 2.0
+    assert by_id["qwen-multilingual"]["device"] == "cpu"
+    assert by_id["qwen-multilingual"]["variant"] == "1.7b-base-q4"
+    assert by_id["chatterbox-expressive"]["exaggeration"] == 0.75
+    assert by_id["chatterbox-expressive"]["cfg_weight"] == 0.5
+    assert by_id["zonos3-hq"]["model"] == "zonos3"
+    assert by_id["fish-s2-gguf"]["model"] == "fish-s2"
+    assert by_id["fish-s2-gguf"]["temperature"] == 0.7
+
+    monkeypatch.setattr(audio, "AUDIO_ENABLED", False)
+    assert client.get("/v1/audio/presets").status_code == 503
+    monkeypatch.setattr(audio, "AUDIO_ENABLED", True)
+
+    monkeypatch.setattr(main, "ALLOW_ANONYMOUS", False)
+    monkeypatch.setattr(main, "API_KEY", "secret-key")
+    assert client.get("/v1/audio/presets").status_code == 401
+    assert client.get("/v1/audio/presets", headers={"Authorization": "Bearer secret-key"}).status_code == 200
+
+
+def test_fish_s2_routes_to_gpu_with_voice_and_sampling_params(monkeypatch, tmp_path):
+    fdir = tmp_path / "models" / "fish-s2"
+    fdir.mkdir(parents=True)
+    (fdir / "model.gguf").write_bytes(b"gguf")
+    gen_wav = _make_wav_bytes(0.25, sr=24000, channels=1)
+    podman_calls = []
+    sent_payloads = []
+
+    async def fake_podman(*args, timeout=None):
+        podman_calls.append(args)
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        if url.endswith("/v1/audio/speech"):
+            sent_payloads.append(kwargs["json"])
+            return httpx.Response(
+                200,
+                content=gen_wav,
+                headers={"X-Audio-Duration-S": "0.250"},
+                request=httpx.Request("POST", url),
+            )
+        return httpx.Response(200, json={"text": "hola"}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+    monkeypatch.setattr(main, "active_alias", None)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "s2-v1", "wav_b64": wav_b64, "ref_text": "hola"},
+    ).status_code == 201
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "fish-s2",
+                "voice": "s2-v1",
+                "input": "hola",
+                "language": "es",
+                "temperature": 0.7,
+                "top_p": 0.85,
+            },
+        )
+
+    assert r.status_code == 200
+    assert r.headers["x-audio-model"] == "fish-s2"
+    assert main.active_alias == "audio:fish-s2"
+    body = sent_payloads[0]
+    assert body["ref_wav_b64"] and body["ref_text"] == "hola" and body["language"] == "es"
+    assert body["temperature"] == 0.7
+    assert body["top_p"] == 0.85
+    gpu_runs = [c for c in podman_calls if c and c[0] == "run" and audio.AUDIO_GPU_CONTAINER in c]
+    assert any("localhost/fish-s2:gpu" in a for a in gpu_runs[0])
+
+
+def test_speech_forwards_advanced_params_per_engine(monkeypatch, tmp_path):
+    # Install f5-spanish, chatterbox, and qwen-tts weights
+    f5_dir = tmp_path / "models" / "f5-spanish"
+    f5_dir.mkdir(parents=True)
+    (f5_dir / "model_1250000.safetensors").write_bytes(b"w")
+    (f5_dir / "vocab.txt").write_text("a\n", encoding="utf-8")
+
+    cb_dir = tmp_path / "models" / "chatterbox"
+    cb_dir.mkdir(parents=True)
+    (cb_dir / "t3.safetensors").write_bytes(b"w")
+
+    qwen_dir = tmp_path / "models" / "qwen-tts"
+    qwen_dir.mkdir(parents=True)
+    (qwen_dir / "qwen-talker-1.7b-base-Q4_K_M.gguf").write_bytes(b"gguf")
+    (qwen_dir / audio.QWEN_TTS_TOKENIZER).write_bytes(b"tok")
+
+    gen_wav = _make_wav_bytes(0.25, sr=24000, channels=1)
+    sent_payloads = []
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        if url.endswith("/v1/audio/speech"):
+            sent_payloads.append(kwargs["json"])
+            return httpx.Response(200, content=gen_wav, request=httpx.Request("POST", url))
+        return httpx.Response(200, json={"status": "ok"}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+    monkeypatch.setattr(main, "active_alias", None)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "adv-v1", "wav_b64": wav_b64, "ref_text": "hola"},
+    ).status_code == 201
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        # 1. f5-tts forwards cfg_strength, ignores chatterbox/qwen params
+        r1 = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "f5-tts",
+                "voice": "adv-v1",
+                "input": "hola",
+                "cfg_strength": 2.5,
+                "exaggeration": 1.0,
+                "temperature": 0.8,
+            },
+        )
+        assert r1.status_code == 200
+        assert sent_payloads[-1]["cfg_strength"] == 2.5
+        assert "exaggeration" not in sent_payloads[-1]
+        assert "temperature" not in sent_payloads[-1]
+
+        # 2. chatterbox forwards exaggeration, cfg_weight, temperature
+        r2 = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "chatterbox",
+                "voice": "adv-v1",
+                "input": "hola",
+                "exaggeration": 0.75,
+                "cfg_weight": 0.5,
+                "temperature": 0.9,
+                "cfg_strength": 2.5,
+                "top_p": 0.9,
+            },
+        )
+        assert r2.status_code == 200
+        assert sent_payloads[-1]["exaggeration"] == 0.75
+        assert sent_payloads[-1]["cfg_weight"] == 0.5
+        assert sent_payloads[-1]["temperature"] == 0.9
+        assert "cfg_strength" not in sent_payloads[-1]
+        assert "top_p" not in sent_payloads[-1]
+
+        # 3. qwen-tts forwards temperature, top_p
+        r3 = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "qwen-tts",
+                "device": "cpu",
+                "variant": "1.7b-base-q4",
+                "voice": "adv-v1",
+                "input": "hola",
+                "temperature": 0.6,
+                "top_p": 0.8,
+                "exaggeration": 0.5,
+            },
+        )
+        assert r3.status_code == 200
+        assert sent_payloads[-1]["temperature"] == 0.6
+        assert sent_payloads[-1]["top_p"] == 0.8
+        assert "exaggeration" not in sent_payloads[-1]
+
+    # Out-of-bounds validation returns 422
+    assert client.post(
+        "/v1/audio/speech",
+        json={"model": "f5-tts", "voice": "adv-v1", "input": "hola", "cfg_strength": 10.0},
+    ).status_code == 422
+    assert client.post(
+        "/v1/audio/speech",
+        json={"model": "chatterbox", "voice": "adv-v1", "input": "hola", "cfg_weight": 1.5},
+    ).status_code == 422

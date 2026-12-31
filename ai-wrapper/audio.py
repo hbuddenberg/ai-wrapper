@@ -199,6 +199,7 @@ AUDIO_MODELS = (
     "fish-openaudio",
     "cosyvoice",
     "zonos3",
+    "fish-s2",
 )
 # GPU-only voice-clone engines whose weights live under <models_root>/<dir>.
 ENGINE_MODEL_DIRS: dict[str, str] = {
@@ -206,6 +207,7 @@ ENGINE_MODEL_DIRS: dict[str, str] = {
     "fish-openaudio": "fish-tts",
     "cosyvoice": "cosyvoice",
     "zonos3": "zonos3",
+    "fish-s2": "fish-s2",
 }
 _VOICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -243,6 +245,7 @@ CHATTERBOX_IMAGE: str = os.getenv("CHATTERBOX_IMAGE", "localhost/chatterbox:gpu"
 FISH_TTS_IMAGE: str = os.getenv("FISH_TTS_IMAGE", "localhost/fish-tts:gpu")
 COSYVOICE_IMAGE: str = os.getenv("COSYVOICE_IMAGE", "localhost/cosyvoice:gpu")
 ZONOS3_IMAGE: str = os.getenv("ZONOS3_IMAGE", "localhost/zonos3:gpu")
+FISH_S2_IMAGE: str = os.getenv("FISH_S2_IMAGE", "localhost/fish-s2:gpu")
 
 # Declarative engine/capability registry (Local TTS Studio provider pattern).
 # Insertion order is the stable response order of GET /v1/audio/engines.
@@ -293,7 +296,74 @@ AUDIO_ENGINE_PROFILES: dict[str, dict[str, Any]] = {
         "image": ZONOS3_IMAGE,
         "notes": "Apache-2.0 · 800M totales / ~100M activos · 43 idiomas · 44.1 kHz",
     },
+    "fish-s2": {
+        "label": "Fish S2-Pro (GGUF)",
+        "device": "gpu",
+        "capabilities": frozenset({"voice_clone"}),
+        "image": FISH_S2_IMAGE,
+        "notes": "s2.cpp GGUF · hybrid CPU/GPU offload",
+    },
 }
+
+AUDIO_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "cosyvoice-emotion",
+        "label": "CosyVoice 3 · Emoción",
+        "badge": "Timbre 0.92 · WER 0.0",
+        "model": "cosyvoice",
+        "device": "gpu",
+        "language": "es",
+        "instruct": "Habla con mucha alegría y energía.",
+    },
+    {
+        "id": "f5-latam",
+        "label": "F5-TTS · Español Latino",
+        "badge": "RTF 0.63x · GPU swap",
+        "model": "f5-tts",
+        "device": "gpu",
+        "language": "es",
+        "nfe_step": 24,
+        "cfg_strength": 2.0,
+        "speed": 1.0,
+    },
+    {
+        "id": "qwen-multilingual",
+        "label": "Qwen3-TTS · Multilingüe",
+        "badge": "CPU · 10 idiomas",
+        "model": "qwen-tts",
+        "device": "cpu",
+        "mode": "base",
+        "variant": "1.7b-base-q4",
+        "language": "es",
+    },
+    {
+        "id": "chatterbox-expressive",
+        "label": "Chatterbox · Expresivo",
+        "badge": "Control de exageración",
+        "model": "chatterbox",
+        "device": "gpu",
+        "language": "es",
+        "exaggeration": 0.75,
+        "cfg_weight": 0.5,
+    },
+    {
+        "id": "zonos3-hq",
+        "label": "ZONOS3-Mini · 44.1 kHz",
+        "badge": "44.1 kHz · 43 idiomas",
+        "model": "zonos3",
+        "device": "gpu",
+        "language": "es",
+    },
+    {
+        "id": "fish-s2-gguf",
+        "label": "Fish S2-Pro · GGUF",
+        "badge": "s2.cpp · GGUF",
+        "model": "fish-s2",
+        "device": "gpu",
+        "language": "es",
+        "temperature": 0.7,
+    },
+)
 
 # Request `mode` values (legacy qwen-tts names and capability names) -> capability.
 _MODE_TO_CAPABILITY: dict[str, str] = {
@@ -1365,6 +1435,11 @@ class SpeechRequest(BaseModel):
     nfe_step: int = Field(default=32, ge=1, le=128)
     speed: float = Field(default=1.0, gt=0.1, le=3.0)
     cross_fade_duration: float = Field(default=0.15, ge=0.0, le=2.0)
+    cfg_strength: float | None = Field(default=None, ge=0.5, le=5.0)
+    exaggeration: float | None = Field(default=None, ge=0.0, le=2.0)
+    cfg_weight: float | None = Field(default=None, ge=0.0, le=1.0)
+    temperature: float | None = Field(default=None, gt=0.0, le=2.0)
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
     analyze: bool = False
 
 
@@ -1428,6 +1503,12 @@ def build_router(host: Any) -> APIRouter:
         _host.check_auth(request)
         _require_enabled()
         return {"engines": _engine_summaries()}
+
+    @router.get("/presets")
+    async def list_presets(request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        return {"presets": [dict(p) for p in AUDIO_PRESETS]}
 
     @router.get("/library/config")
     async def get_library_config(request: Request):
@@ -1852,6 +1933,11 @@ def build_router(host: Any) -> APIRouter:
         nfe_step: int = 32,
         speed: float = 1.0,
         cross_fade_duration: float = 0.15,
+        cfg_strength: float | None = None,
+        exaggeration: float | None = None,
+        cfg_weight: float | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> dict[str, Any]:
         global _gpu_audio_container_active, _cpu_tts_started, _cpu_tts_last_used
         engine_id = _engine_for_model(model)
@@ -1945,6 +2031,17 @@ def build_router(host: Any) -> APIRouter:
                 payload.pop("cross_fade_duration", None)
                 if target_model == "cosyvoice" and instruct and instruct.strip():
                     payload["instruct"] = instruct.strip()
+
+        target_engine = _engine_for_model(target_model)
+        for param_name, param_val, allowed_engines in (
+            ("cfg_strength", cfg_strength, frozenset({"f5-tts"})),
+            ("exaggeration", exaggeration, frozenset({"chatterbox"})),
+            ("cfg_weight", cfg_weight, frozenset({"chatterbox"})),
+            ("temperature", temperature, frozenset({"chatterbox", "fish-s2", "qwen-tts"})),
+            ("top_p", top_p, frozenset({"fish-s2", "qwen-tts"})),
+        ):
+            if param_val is not None and target_engine in allowed_engines:
+                payload[param_name] = param_val
 
         t0 = time.perf_counter()
         if target_device == "gpu":
@@ -2052,6 +2149,11 @@ def build_router(host: Any) -> APIRouter:
             nfe_step=req.nfe_step,
             speed=req.speed,
             cross_fade_duration=req.cross_fade_duration,
+            cfg_strength=req.cfg_strength,
+            exaggeration=req.exaggeration,
+            cfg_weight=req.cfg_weight,
+            temperature=req.temperature,
+            top_p=req.top_p,
         )
         wav_bytes = synth["wav_bytes"]
         headers = {

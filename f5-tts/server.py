@@ -140,6 +140,7 @@ class SpeechRequest(BaseModel):
     nfe_step: int = Field(default=32, ge=1, le=128)
     speed: float = Field(default=1.0, gt=0.1, le=3.0)
     cross_fade_duration: float = Field(default=0.15, ge=0.0, le=2.0)
+    cfg_strength: float = Field(default=2.0, ge=0.5, le=5.0)
 
 
 @app.get("/health")
@@ -175,6 +176,7 @@ def synthesize_speech(req: SpeechRequest) -> Response:
                 nfe_step=req.nfe_step,
                 speed=req.speed,
                 cross_fade_duration=req.cross_fade_duration,
+                cfg_strength=req.cfg_strength,
             )
             gen_time_s = time.perf_counter() - t0
     finally:
