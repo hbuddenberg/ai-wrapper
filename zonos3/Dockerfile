@@ -15,6 +15,8 @@ RUN pip install --no-cache-dir torch torchaudio --index-url https://download.pyt
     "uvicorn[standard]" \
     python-multipart
 
+RUN pip install --no-cache-dir soxr
+
 WORKDIR /app
 COPY server.py /app/server.py
 
