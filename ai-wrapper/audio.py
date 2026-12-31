@@ -1511,6 +1511,7 @@ class AdaptTextRequest(BaseModel):
     language: str = "es"
     region: str = "neutral"
     style_note: str | None = None
+    model: str | None = None
 
 
 class TranscribeRequest(BaseModel):
@@ -2378,18 +2379,26 @@ def build_router(host: Any) -> APIRouter:
             return {"text": req.text, "language": lang_key, "region": region_key, "model": None}
 
         active = _host.active_alias
-        if isinstance(active, str) and active and not active.startswith(("__audio__:", "audio:")):
+        requested_model = (req.model or "").strip() or None
+        registry = _host.scan_registry()
+        candidates = [
+            alias
+            for alias in registry
+            if alias != "vision-sidecar" and not alias.startswith(("__audio__:", "audio:"))
+        ]
+        if requested_model:
+            if requested_model not in registry:
+                raise HTTPException(
+                    400,
+                    f"Unknown model {requested_model!r}; available: {candidates}",
+                )
+            model = requested_model
+        elif isinstance(active, str) and active and not active.startswith(("__audio__:", "audio:")):
             model = active
-        else:
-            registry = _host.scan_registry()
-            candidates = [
-                alias
-                for alias in registry
-                if alias != "vision-sidecar" and not alias.startswith(("__audio__:", "audio:"))
-            ]
-            if not candidates:
-                raise HTTPException(503, "No chat model available for text adaptation")
+        elif candidates:
             model = candidates[0]
+        else:
+            raise HTTPException(503, "No chat model available for text adaptation")
 
         lang_name = ADAPT_TEXT_LANGUAGES[lang_key]
         region_desc = ADAPT_TEXT_REGIONS[region_key]
