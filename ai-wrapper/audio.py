@@ -867,6 +867,7 @@ async def _start_audio_container(
         for k, v in env.items():
             args += ["-e", f"{k}={v}"]
     args.append(image)
+    _qwen_registered_voices.clear()
     rc, _out, err = await _host._podman_exec(*args, timeout=_host.PODMAN_TIMEOUT_S * 4)
     if rc != 0:
         raise HTTPException(503, f"{label} failed to start: {err.strip()[:300]}")
@@ -876,9 +877,15 @@ async def _start_audio_container(
 _qwen_registered_voices: set[tuple[str, str]] = set()
 
 
-async def _register_qwen_voice(variant: str, name: str, wav_b64: str, ref_text: str) -> None:
+async def _register_qwen_voice(
+    variant: str,
+    name: str,
+    wav_b64: str,
+    ref_text: str,
+    container: str = AUDIO_CPU_CONTAINER,
+) -> None:
     """Register a cloned voice on the running qwen-tts sidecar (idempotent per sidecar run)."""
-    key = (variant, name)
+    key = (container, variant, name)
     if key in _qwen_registered_voices:
         return
     try:
@@ -886,13 +893,13 @@ async def _register_qwen_voice(variant: str, name: str, wav_b64: str, ref_text: 
             timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)
         ) as client:
             r = await client.post(
-                f"http://{AUDIO_CPU_CONTAINER}:{AUDIO_PORT}/v1/audio/voices",
+                f"http://{container}:{AUDIO_PORT}/v1/audio/voices",
                 json={"name": name, "wav_b64": wav_b64, "ref_text": ref_text},
             )
         if r.status_code >= 400:
             raise HTTPException(502, f"qwen-tts voice registration failed: {r.text[:300]}")
     except httpx.HTTPError as exc:
-        raise HTTPException(503, f"CPU audio sidecar unreachable: {exc}") from exc
+        raise HTTPException(503, f"qwen-tts sidecar unreachable: {exc}") from exc
     _qwen_registered_voices.add(key)
 
 
@@ -1583,6 +1590,14 @@ def build_router(host: Any) -> APIRouter:
             async with _engine_lock(engine_id or target_model):
                 await _host.acquire_audio_gpu(alias, _start_gpu)
                 try:
+                    if qwen_needs_voice_registration:
+                        await _register_qwen_voice(
+                            qwen_variant or "qwen-tts",
+                            voice_id.strip(),
+                            ref_wav_b64,
+                            ref_text,
+                            container=AUDIO_GPU_CONTAINER,
+                        )
                     async with httpx.AsyncClient(
                         timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)
                     ) as client:

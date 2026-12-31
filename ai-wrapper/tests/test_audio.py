@@ -1255,7 +1255,13 @@ def test_qwen_tts_gpu_device_uses_cuda_image_and_swap(monkeypatch, tmp_path):
         json={"voice_id": "qwen-gpu-v", "wav_b64": wav_b64, "ref_text": "hola"},
     ).status_code == 201
 
-    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+    posted_urls = []
+
+    async def recording_post(url, kwargs):
+        posted_urls.append(url)
+        return await fake_post(url, kwargs)
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(recording_post)):
         r = client.post(
             "/v1/audio/speech",
             json={"model": "qwen-tts", "voice": "qwen-gpu-v", "input": "hola", "device": "gpu", "mode": "base", "variant": "1.7b-base-q4"},
@@ -1263,6 +1269,7 @@ def test_qwen_tts_gpu_device_uses_cuda_image_and_swap(monkeypatch, tmp_path):
 
     assert r.status_code == 200
     assert r.headers["x-audio-device"] == "gpu"
+    assert any(u.endswith("/v1/audio/voices") and audio.AUDIO_GPU_CONTAINER in u for u in posted_urls)
     assert main.active_alias == "audio:qwen-tts:1.7b-base-q4"
     gpu_runs = [c for c in podman_calls if c and c[0] == "run" and audio.AUDIO_GPU_CONTAINER in c]
     assert gpu_runs, "qwen GPU container was not started"
