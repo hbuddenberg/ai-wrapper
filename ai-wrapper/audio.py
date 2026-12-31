@@ -975,6 +975,7 @@ async def _ensure_analyzer_sidecar() -> None:
             AUDIO_ANALYZER_IMAGE,
             gpu=False,
             label="Audio analyzer sidecar",
+            env={"WHISPER_MODEL": os.environ.get("AUDIO_WHISPER_MODEL", "/models/whisper-small")},
         )
         _analyzer_started = True
         _analyzer_last_used = asyncio.get_running_loop().time()
