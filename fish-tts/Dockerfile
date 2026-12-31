@@ -6,7 +6,7 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # CUDA torch first so fish-speech does not pull a CPU/other-CUDA wheel.
-RUN pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cu124
+RUN pip install --no-cache-dir torch==2.8.0 torchaudio==2.8.0
 
 # Fish Speech / OpenAudio from source. Upstream ships a pyproject.toml (no
 # requirements.txt on current main); install requirements.txt only if present.
@@ -16,7 +16,7 @@ RUN git clone --recursive --depth 1 https://github.com/fishaudio/fish-speech.git
          pip install --no-cache-dir -r requirements.txt \
            --extra-index-url https://download.pytorch.org/whl/cu124; \
        fi \
-    && pip install --no-cache-dir -e . --extra-index-url https://download.pytorch.org/whl/cu124 \
+    && pip install --no-cache-dir -e . \
     && pip install --no-cache-dir \
     fastapi "uvicorn[standard]" soundfile numpy python-multipart
 
