@@ -186,7 +186,25 @@ QWEN_MODEL_CATALOG: dict[str, dict[str, str]] = {
     },
 }
 
-AUDIO_MODELS = ("qwen-tts", "f5-tts", "f5-spanish", "f5-en", "f5-de", "f5-fr", "f5-ja", "f5-ru")
+AUDIO_MODELS = (
+    "qwen-tts",
+    "f5-tts",
+    "f5-spanish",
+    "f5-en",
+    "f5-de",
+    "f5-fr",
+    "f5-ja",
+    "f5-ru",
+    "chatterbox",
+    "fish-openaudio",
+    "cosyvoice",
+)
+# GPU-only voice-clone engines whose weights live under <models_root>/<dir>.
+ENGINE_MODEL_DIRS: dict[str, str] = {
+    "chatterbox": "chatterbox",
+    "fish-openaudio": "fish-tts",
+    "cosyvoice": "cosyvoice",
+}
 _VOICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -224,7 +242,8 @@ COSYVOICE_IMAGE: str = os.getenv("COSYVOICE_IMAGE", "localhost/cosyvoice:gpu")
 
 # Declarative engine/capability registry (Local TTS Studio provider pattern).
 # Insertion order is the stable response order of GET /v1/audio/engines.
-# Only qwen-tts and f5-tts are wired for synthesis; the rest get adapters in W3.
+# All engines are wired for synthesis; chatterbox/fish-openaudio/cosyvoice are GPU-only
+# voice-clone adapters whose weights live under ENGINE_MODEL_DIRS.
 AUDIO_ENGINE_PROFILES: dict[str, dict[str, Any]] = {
     "qwen-tts": {
         "label": "Qwen3-TTS",
@@ -1074,6 +1093,12 @@ def _parse_multipart_voice(content_type: str, body: bytes) -> tuple[bytes, dict[
 
 
 def _resolve_device(model: str, device: str) -> str:
+    if model in ENGINE_MODEL_DIRS:
+        if device in ("auto", "gpu"):
+            return "gpu"
+        if device == "cpu":
+            raise HTTPException(400, f"{model} runs on GPU only; use device 'auto' or 'gpu'")
+        raise HTTPException(400, f"Invalid device {device!r}; expected 'auto', 'cpu', or 'gpu'")
     if device == "auto":
         return "cpu" if model == "qwen-tts" else "gpu"
     if device == "gpu" and model == "qwen-tts":
@@ -1084,6 +1109,8 @@ def _resolve_device(model: str, device: str) -> str:
 
 
 def _image_for_model(model: str) -> str:
+    if model in ENGINE_MODEL_DIRS:
+        return AUDIO_ENGINE_PROFILES[model]["image"]
     return QWEN_TTS_IMAGE if model == "qwen-tts" else F5_TTS_IMAGE
 
 
@@ -1123,6 +1150,24 @@ def _engine_installed(engine: str) -> bool:
     if engine == "f5-tts":
         root = _models_root()
         return any(_is_f5_pack_installed(root / e["dir"], e) for e in F5_MODEL_CATALOG.values())
+    if engine in ENGINE_MODEL_DIRS:
+        return _model_dir_has_weights(_models_root() / ENGINE_MODEL_DIRS[engine])
+    return False
+
+
+def _model_dir_has_weights(model_dir: Path) -> bool:
+    """True when model_dir holds at least one non-empty regular file (ignoring hidden/__pycache__)."""
+    if not model_dir.is_dir():
+        return False
+    try:
+        for path in model_dir.rglob("*"):
+            rel_parts = path.relative_to(model_dir).parts
+            if any(p.startswith(".") or p == "__pycache__" for p in rel_parts):
+                continue
+            if path.is_file() and path.stat().st_size > 0:
+                return True
+    except OSError:
+        return False
     return False
 
 
@@ -1451,6 +1496,13 @@ def build_router(host: Any) -> APIRouter:
         else:
             target_model = model
 
+        if target_model in ENGINE_MODEL_DIRS and not _engine_installed(target_model):
+            raise HTTPException(
+                400,
+                f"{target_model} model is not installed under /models/{ENGINE_MODEL_DIRS[target_model]}; "
+                "download it first",
+            )
+
         target_device = _resolve_device(target_model, device)
         image = _image_for_model(target_model)
         payload: dict[str, Any] = {
@@ -1504,6 +1556,13 @@ def build_router(host: Any) -> APIRouter:
             ref_wav_b64 = base64.b64encode(ref_wav_bytes).decode("ascii")
             payload["ref_wav_b64"] = ref_wav_b64
             payload["ref_text"] = str(meta.get("ref_text") or "")
+            if target_model in ENGINE_MODEL_DIRS:
+                payload["language"] = language
+                payload["speed"] = speed
+                payload.pop("nfe_step", None)
+                payload.pop("cross_fade_duration", None)
+                if target_model == "cosyvoice" and instruct and instruct.strip():
+                    payload["instruct"] = instruct.strip()
 
         t0 = time.perf_counter()
         if target_device == "gpu":

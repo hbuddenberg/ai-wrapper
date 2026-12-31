@@ -1395,3 +1395,158 @@ def test_concurrent_f5_gpu_requests_are_serialized(monkeypatch, tmp_path):
     assert state["calls"] == 2
     assert state["max"] == 1
     assert main._inflight == 0
+
+
+def _new_engine_setup(monkeypatch, tmp_path, *, install_dirs=(), voice_id="ne-v", ref_text="hola mundo"):
+    models_root = tmp_path / "models"
+    for d in install_dirs:
+        (models_root / d).mkdir(parents=True, exist_ok=True)
+        (models_root / d / "model.safetensors").write_bytes(b"weights")
+
+    gen_wav = _make_wav_bytes(0.1, sr=24000, channels=1)
+    seen = []
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        seen.append((url, kwargs.get("json")))
+        return httpx.Response(
+            200,
+            content=gen_wav,
+            headers={"X-Audio-Duration-S": "0.100", "X-Gen-Time-S": "0.020", "X-RTF": "0.200"},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": voice_id, "wav_b64": wav_b64, "ref_text": ref_text},
+    ).status_code == 201
+    return client, seen, fake_post
+
+
+def test_chatterbox_missing_model_dir_returns_400(monkeypatch, tmp_path):
+    client, seen, fake_post = _new_engine_setup(monkeypatch, tmp_path)
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r = client.post(
+            "/v1/audio/speech",
+            json={"model": "chatterbox", "voice": "ne-v", "input": "hola"},
+        )
+    assert r.status_code == 400
+    detail = r.json()["detail"]
+    assert detail == "chatterbox model is not installed under /models/chatterbox; download it first"
+    assert str(tmp_path) not in detail
+    assert seen == []
+    assert main.active_alias is None
+
+
+def test_chatterbox_routes_to_gpu_with_voice_payload(monkeypatch, tmp_path):
+    client, seen, fake_post = _new_engine_setup(monkeypatch, tmp_path, install_dirs=("chatterbox",))
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r = client.post(
+            "/v1/audio/speech",
+            json={"model": "chatterbox", "voice": "ne-v", "input": "hola", "language": "es", "speed": 1.2},
+        )
+    assert r.status_code == 200, r.text
+    assert r.headers["x-audio-model"] == "chatterbox"
+    assert r.headers["x-audio-device"] == "gpu"
+    assert main.active_alias == "audio:chatterbox"
+    url, body = seen[-1]
+    assert url == f"http://{audio.AUDIO_GPU_CONTAINER}:{audio.AUDIO_PORT}/v1/audio/speech"
+    assert body["model"] == "chatterbox"
+    assert body["input"] == "hola"
+    assert body["ref_wav_b64"]
+    assert body["ref_text"] == "hola mundo"
+    assert body["language"] == "es"
+    assert body["speed"] == 1.2
+    for key in ("nfe_step", "cross_fade_duration", "instruct"):
+        assert key not in body
+
+
+def test_chatterbox_requires_voice(monkeypatch, tmp_path):
+    client, seen, fake_post = _new_engine_setup(monkeypatch, tmp_path, install_dirs=("chatterbox",))
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r = client.post("/v1/audio/speech", json={"model": "chatterbox", "input": "hola"})
+    assert r.status_code == 400
+    assert seen == []
+
+
+def test_cosyvoice_forwards_instruct_only_when_present(monkeypatch, tmp_path):
+    client, seen, fake_post = _new_engine_setup(monkeypatch, tmp_path, install_dirs=("cosyvoice",))
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        with_instr = client.post(
+            "/v1/audio/speech",
+            json={"model": "cosyvoice", "voice": "ne-v", "input": "hola", "instruct": "  habla alegre  "},
+        )
+        assert with_instr.status_code == 200, with_instr.text
+        assert seen[-1][1]["instruct"] == "habla alegre"
+        without = client.post(
+            "/v1/audio/speech",
+            json={"model": "cosyvoice", "voice": "ne-v", "input": "hola"},
+        )
+        assert without.status_code == 200, without.text
+        assert "instruct" not in seen[-1][1]
+    assert without.headers["x-audio-model"] == "cosyvoice"
+    assert main.active_alias == "audio:cosyvoice"
+
+
+def test_fish_openaudio_routes_to_gpu(monkeypatch, tmp_path):
+    client, seen, fake_post = _new_engine_setup(monkeypatch, tmp_path, install_dirs=("fish-tts",))
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r = client.post(
+            "/v1/audio/speech",
+            json={"model": "fish-openaudio", "voice": "ne-v", "input": "hola"},
+        )
+    assert r.status_code == 200, r.text
+    assert r.headers["x-audio-model"] == "fish-openaudio"
+    assert main.active_alias == "audio:fish-openaudio"
+    assert seen[-1][1]["ref_text"] == "hola mundo"
+    assert audio._image_for_model("fish-openaudio") == audio.FISH_TTS_IMAGE
+    assert audio._image_for_model("chatterbox") == audio.CHATTERBOX_IMAGE
+    assert audio._image_for_model("cosyvoice") == audio.COSYVOICE_IMAGE
+    assert audio._image_for_model("qwen-tts") == audio.QWEN_TTS_IMAGE
+    assert audio._image_for_model("f5-spanish") == audio.F5_TTS_IMAGE
+
+
+def test_cosyvoice_cpu_device_rejected(monkeypatch, tmp_path):
+    assert audio._resolve_device("cosyvoice", "auto") == "gpu"
+    with pytest.raises(audio.HTTPException) as exc:
+        audio._resolve_device("cosyvoice", "cpu")
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "cosyvoice runs on GPU only; use device 'auto' or 'gpu'"
+    # Preserve: existing engines keep previous device resolution.
+    assert audio._resolve_device("qwen-tts", "auto") == "cpu"
+    assert audio._resolve_device("f5-spanish", "cpu") == "cpu"
+
+    client, seen, fake_post = _new_engine_setup(monkeypatch, tmp_path, install_dirs=("cosyvoice",))
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r = client.post(
+            "/v1/audio/speech",
+            json={"model": "cosyvoice", "voice": "ne-v", "input": "hola", "device": "cpu"},
+        )
+    assert r.status_code == 400
+    assert r.json()["detail"] == "cosyvoice runs on GPU only; use device 'auto' or 'gpu'"
+    assert seen == []
+    assert main.active_alias is None
+
+
+def test_engines_reports_new_engine_installed_when_dir_has_file(monkeypatch, tmp_path):
+    models_root = tmp_path / "models"
+    (models_root / "chatterbox").mkdir(parents=True)
+    (models_root / "chatterbox" / "t3.safetensors").write_bytes(b"w")
+    # Only hidden/pycache/empty content does not count as installed.
+    (models_root / "cosyvoice" / "__pycache__").mkdir(parents=True)
+    (models_root / "cosyvoice" / "__pycache__" / "x.pyc").write_bytes(b"c")
+    (models_root / "cosyvoice" / ".hidden").write_bytes(b"h")
+    (models_root / "cosyvoice" / "empty.bin").write_bytes(b"")
+    client = TestClient(main.app, raise_server_exceptions=False)
+    by_id = {e["id"]: e for e in client.get("/v1/audio/engines").json()["engines"]}
+    assert by_id["chatterbox"]["installed"] is True
+    assert by_id["cosyvoice"]["installed"] is False
+    assert by_id["fish-openaudio"]["installed"] is False
