@@ -1565,8 +1565,6 @@ def build_router(host: Any) -> APIRouter:
                 ref_wav_b64 = base64.b64encode(ref_wav_bytes).decode("ascii")
                 ref_text = str(meta.get("ref_text") or "")
                 payload["voice"] = voice_id.strip()
-                if instruct and instruct.strip():
-                    payload["instructions"] = instruct.strip()
                 qwen_needs_voice_registration = True
         else:
             if not (voice_id or "").strip():
