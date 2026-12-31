@@ -14,6 +14,9 @@ RUN pip install --no-cache-dir torch==2.3.1 torchaudio==2.3.1 \
     && pip install --no-cache-dir \
     fastapi "uvicorn[standard]" soundfile numpy python-multipart onnxruntime==1.18.0
 
+# Extra runtime deps imported by cosyvoice.cli (not in the filtered requirements)
+RUN pip install --no-cache-dir openai-whisper==20231117 pyworld==0.3.4
+
 ENV PYTHONPATH=/opt/CosyVoice:/opt/CosyVoice/third_party/Matcha-TTS
 # Weights are NOT baked in: mount them read-only at /models/cosyvoice.
 ENV COSYVOICE_MODEL_DIR=/models/cosyvoice
