@@ -119,7 +119,7 @@ def test_zero_shot_returns_wav_with_metrics_headers(server, tmp_path):
     call = FakeModel.calls[0]
     assert call["method"] == "zero_shot"
     assert call["tts_text"] == "Hola mundo"
-    assert call["prompt_text"] == "texto de referencia"
+    assert call["prompt_text"] == "You are a helpful assistant.<|endofprompt|>texto de referencia"
     assert call["stream"] is False and call["speed"] == 1.2
     assert call["prompt_existed"] is True
     assert not os.path.exists(call["prompt_wav"])  # temp file cleaned up
@@ -142,7 +142,7 @@ def test_instruct_prefers_instruct2(server):
     })
     assert r.status_code == 200, r.text
     assert [c["method"] for c in FakeModel.calls] == ["instruct2"]
-    assert FakeModel.calls[0]["instruct_text"] == "habla alegre"
+    assert FakeModel.calls[0]["instruct_text"] == "habla alegre<|endofprompt|>"
 
 
 def test_instruct_ignored_when_method_missing(server, monkeypatch):

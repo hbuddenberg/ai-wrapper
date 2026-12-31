@@ -85,15 +85,28 @@ def _to_mono_numpy(wav: Any) -> np.ndarray:
     return arr
 
 
+COSY3_PROMPT_PREFIX = "You are a helpful assistant.<|endofprompt|>"
+
+
+def _cosy3_conditioned(prefix: str, text: str) -> str:
+    """CosyVoice3 asserts <|endofprompt|> is present in text or prompt_text."""
+    if "<|endofprompt|>" in text:
+        return text
+    return prefix + text
+
+
 def _run_inference(tts: Any, req: "SpeechRequest", prompt_wav: str) -> np.ndarray:
     """Select instruct2 / zero-shot / cross-lingual and concatenate the yielded chunks."""
     instruct = (req.instruct or "").strip()
     if instruct and hasattr(tts, "inference_instruct2"):
-        chunks = tts.inference_instruct2(req.input, instruct, prompt_wav, stream=False, speed=req.speed)
+        instruct_text = instruct if "<|endofprompt|>" in instruct else instruct + "<|endofprompt|>"
+        chunks = tts.inference_instruct2(req.input, instruct_text, prompt_wav, stream=False, speed=req.speed)
     elif req.ref_text.strip():
-        chunks = tts.inference_zero_shot(req.input, req.ref_text, prompt_wav, stream=False, speed=req.speed)
+        prompt_text = _cosy3_conditioned(COSY3_PROMPT_PREFIX, req.ref_text.strip())
+        chunks = tts.inference_zero_shot(req.input, prompt_text, prompt_wav, stream=False, speed=req.speed)
     else:
-        chunks = tts.inference_cross_lingual(req.input, prompt_wav, stream=False, speed=req.speed)
+        tts_text = _cosy3_conditioned(COSY3_PROMPT_PREFIX, req.input)
+        chunks = tts.inference_cross_lingual(tts_text, prompt_wav, stream=False, speed=req.speed)
     parts = [_to_mono_numpy(chunk["tts_speech"]) for chunk in chunks]
     if not parts:
         raise RuntimeError("model produced no audio")
