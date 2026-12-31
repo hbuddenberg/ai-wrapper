@@ -17,6 +17,7 @@ RUN pip install --no-cache-dir torch==2.3.1 torchaudio==2.3.1 \
 # Extra runtime deps imported by cosyvoice.cli (not in the filtered requirements)
 # pyworld is only imported by cosyvoice.dataset.processor (not the cli path); whisper IS imported by cli/frontend.py
 RUN pip install --no-cache-dir "setuptools<81" wheel && pip install --no-cache-dir --no-build-isolation openai-whisper==20231117
+RUN pip install --no-cache-dir diffusers==0.29.0 x-transformers==2.11.24
 
 ENV PYTHONPATH=/opt/CosyVoice:/opt/CosyVoice/third_party/Matcha-TTS
 # Weights are NOT baked in: mount them read-only at /models/cosyvoice.
