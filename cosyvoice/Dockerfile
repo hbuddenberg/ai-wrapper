@@ -7,11 +7,12 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
 RUN git clone --recursive --depth 1 --shallow-submodules \
     https://github.com/FunAudioLLM/CosyVoice.git /opt/CosyVoice
 
-# CUDA torch first so requirements.txt does not pull a CPU/other-CUDA wheel.
-RUN pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cu124 \
-    && pip install --no-cache-dir -r /opt/CosyVoice/requirements.txt \
+# CUDA torch pinned to the cu121 wheels the CosyVoice requirements expect.
+RUN pip install --no-cache-dir torch==2.3.1 torchaudio==2.3.1 \
+    && grep -viE '^(tensorrt|deepspeed|gradio|openai-whisper|lightning|diffusers|matplotlib|tensorboard|x-transformers|modelscope|onnxruntime-gpu|pyworld|grpcio-tools)' /opt/CosyVoice/requirements.txt > /tmp/cosyvoice-req.txt \
+    && pip install --no-cache-dir -r /tmp/cosyvoice-req.txt \
     && pip install --no-cache-dir \
-    fastapi "uvicorn[standard]" soundfile numpy python-multipart
+    fastapi "uvicorn[standard]" soundfile numpy python-multipart onnxruntime==1.18.0
 
 ENV PYTHONPATH=/opt/CosyVoice:/opt/CosyVoice/third_party/Matcha-TTS
 # Weights are NOT baked in: mount them read-only at /models/cosyvoice.
