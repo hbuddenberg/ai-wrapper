@@ -32,6 +32,7 @@ def _make_wav_bytes(duration_s: float = 0.1, sr: int = 16000, channels: int = 1)
 
 @pytest.fixture(autouse=True)
 def reset_audio_state(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUDIO_CONFIG_PATH", raising=False)
     monkeypatch.setattr(audio, "VOICES_DIR", tmp_path / "voices")
     monkeypatch.setattr(main, "MODELS_DIR", tmp_path / "models")
     monkeypatch.setattr(audio, "AUDIO_ENABLED", True)
@@ -1643,3 +1644,163 @@ def test_zonos3_routes_to_gpu_with_voice_payload(monkeypatch, tmp_path):
     assert body["ref_wav_b64"] and body["ref_text"] == "hola" and body["language"] == "es"
     gpu_runs = [c for c in podman_calls if c and c[0] == "run" and audio.AUDIO_GPU_CONTAINER in c]
     assert any("localhost/zonos3:gpu" in a for a in gpu_runs[0])
+
+
+def test_library_config_get_post_and_allowed_roots(monkeypatch, tmp_path):
+    cfg_file = tmp_path / ".audio_config.json"
+    monkeypatch.setenv("AUDIO_CONFIG_PATH", str(cfg_file))
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    # Default config before any POST
+    r0 = client.get("/v1/audio/library/config")
+    assert r0.status_code == 200
+    d0 = r0.json()
+    assert d0["library_dir"] is None
+    assert d0["voices_dir"] == str(tmp_path / "voices")
+    assert d0["clips_dir"] == str(tmp_path / "voices" / "_clips")
+    assert "/mnt/nasdisk" in d0["allowed_roots"]
+    assert "/var/mnt/nasdisk" in d0["allowed_roots"]
+    assert "/models" in d0["allowed_roots"]
+    assert str(tmp_path / "voices") in d0["allowed_roots"]
+
+    # Reject relative path, outside allowed roots, and traversal
+    assert client.post("/v1/audio/library/config", json={"library_dir": "relative/path"}).status_code == 400
+    assert client.post("/v1/audio/library/config", json={"library_dir": str(tmp_path / "outside")}).status_code == 400
+    assert client.post("/v1/audio/library/config", json={"library_dir": "/models/../etc"}).status_code == 400
+
+    # Valid path under VOICES_DIR
+    nas_sim = tmp_path / "voices" / "nas_sim"
+    r1 = client.post("/v1/audio/library/config", json={"library_dir": str(nas_sim)})
+    assert r1.status_code == 200, r1.text
+    d1 = r1.json()
+    assert d1["library_dir"] == str(nas_sim)
+    assert d1["voices_dir"] == str(nas_sim / "voices")
+    assert d1["clips_dir"] == str(nas_sim / "clips")
+    assert (nas_sim / "voices").is_dir()
+    assert (nas_sim / "clips").is_dir()
+    assert json.loads(cfg_file.read_text(encoding="utf-8"))["library_dir"] == str(nas_sim)
+    assert audio._voices_root() == nas_sim / "voices"
+    assert audio._clips_root() == nas_sim / "clips"
+
+
+def test_voice_category_create_list_patch_move_and_delete(monkeypatch, tmp_path):
+    monkeypatch.setenv("AUDIO_CONFIG_PATH", str(tmp_path / ".audio_config.json"))
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes(0.1, sr=24000, channels=1)).decode("ascii")
+
+    # Create categorized voice and uncategorized voice
+    r1 = client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "vader", "name": "Vader", "category": "Star Wars", "wav_b64": wav_b64, "ref_text": "No"},
+    )
+    assert r1.status_code == 201, r1.text
+    assert r1.json()["category"] == "Star Wars"
+    assert (tmp_path / "voices" / "star-wars" / "vader" / "meta.json").is_file()
+
+    r2 = client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "plain", "name": "Plain", "wav_b64": wav_b64, "ref_text": "Hi"},
+    )
+    assert r2.status_code == 201
+    assert r2.json()["category"] == ""
+    assert (tmp_path / "voices" / "plain" / "meta.json").is_file()
+
+    # List all and filter by category
+    listed = client.get("/v1/audio/voices").json()["voices"]
+    assert sorted(v["voice_id"] for v in listed) == ["plain", "vader"]
+    filtered = client.get("/v1/audio/voices?category=Star%20Wars").json()["voices"]
+    assert [v["voice_id"] for v in filtered] == ["vader"]
+
+    # Audio retrieval works from category subdir
+    assert client.get("/v1/audio/voices/vader/audio").status_code == 200
+
+    # PATCH moves voice to new category and updates name
+    p1 = client.patch("/v1/audio/voices/vader", json={"category": "Villains", "name": "Darth Vader"})
+    assert p1.status_code == 200, p1.text
+    assert p1.json()["category"] == "Villains"
+    assert p1.json()["name"] == "Darth Vader"
+    assert (tmp_path / "voices" / "villains" / "vader" / "meta.json").is_file()
+    assert not (tmp_path / "voices" / "star-wars").exists()
+
+    # PATCH to empty category moves back to root
+    p2 = client.patch("/v1/audio/voices/vader", json={"category": ""})
+    assert p2.status_code == 200
+    assert (tmp_path / "voices" / "vader" / "meta.json").is_file()
+    assert not (tmp_path / "voices" / "villains").exists()
+
+    # DELETE works
+    assert client.delete("/v1/audio/voices/vader").status_code == 200
+    assert client.get("/v1/audio/voices/vader/audio").status_code == 404
+
+
+def test_clips_crud_and_full_recipe_metadata(monkeypatch, tmp_path):
+    monkeypatch.setenv("AUDIO_CONFIG_PATH", str(tmp_path / ".audio_config.json"))
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_bytes = _make_wav_bytes(0.2, sr=24000, channels=1)
+    wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+
+    recipe = {
+        "name": "Intro Line",
+        "category": "Narrator",
+        "wav_b64": wav_b64,
+        "text": "Bienvenidos al mundo.",
+        "model": "qwen-tts",
+        "variant": "1.7b-base-q4",
+        "mode": "base",
+        "device": "cpu",
+        "language": "es",
+        "region": "ar",
+        "instruct": "warm and steady",
+        "voice_id": "v1",
+        "voice_name": "V1",
+        "speaker": "vivian",
+        "nfe_step": 32,
+        "speed": 1.1,
+        "cross_fade_duration": 0.15,
+        "metrics": {"speaker_similarity": 0.92, "wer": 0.05},
+    }
+    created = client.post("/v1/audio/clips", json=recipe)
+    assert created.status_code == 201, created.text
+    c1 = created.json()
+    cid = c1["clip_id"]
+    for key in (
+        "name", "category", "text", "model", "variant", "mode", "device",
+        "language", "region", "instruct", "voice_id", "voice_name", "speaker",
+        "nfe_step", "speed", "cross_fade_duration", "metrics",
+    ):
+        assert c1[key] == recipe[key]
+    assert (tmp_path / "voices" / "_clips" / "narrator" / f"{cid}.wav").is_file()
+    assert (tmp_path / "voices" / "_clips" / "narrator" / f"{cid}.json").is_file()
+
+    # Uncategorized clip goes under _uncategorized
+    c2_resp = client.post("/v1/audio/clips", json={"name": "Scratch", "wav_b64": wav_b64})
+    assert c2_resp.status_code == 201
+    cid2 = c2_resp.json()["clip_id"]
+    assert (tmp_path / "voices" / "_clips" / "_uncategorized" / f"{cid2}.wav").is_file()
+
+    # GET /v1/audio/clips & category filter
+    listed = client.get("/v1/audio/clips").json()
+    assert len(listed["clips"]) == 2
+    assert listed["categories"] == ["Narrator"]
+    filtered = client.get("/v1/audio/clips?category=Narrator").json()
+    assert [c["clip_id"] for c in filtered["clips"]] == [cid]
+
+    # GET audio
+    audio_resp = client.get(f"/v1/audio/clips/{cid}/audio")
+    assert audio_resp.status_code == 200
+    assert audio_resp.headers["content-type"] == "audio/wav"
+    assert audio_resp.content == wav_bytes
+
+    # PATCH moves category and updates name
+    patched = client.patch(f"/v1/audio/clips/{cid}", json={"category": "Hero", "name": "Hero Intro"})
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["category"] == "Hero"
+    assert patched.json()["name"] == "Hero Intro"
+    assert (tmp_path / "voices" / "_clips" / "hero" / f"{cid}.wav").is_file()
+    assert not (tmp_path / "voices" / "_clips" / "narrator").exists()
+
+    # DELETE removes .wav and .json
+    deleted = client.delete(f"/v1/audio/clips/{cid}")
+    assert deleted.status_code == 200
+    assert not (tmp_path / "voices" / "_clips" / "hero").exists()
+    assert client.get(f"/v1/audio/clips/{cid}/audio").status_code == 404

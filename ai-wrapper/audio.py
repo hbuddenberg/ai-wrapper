@@ -349,8 +349,53 @@ def _require_enabled() -> None:
         raise HTTPException(503, "Audio subsystem is disabled (AUDIO_ENABLED=off)")
 
 
+def _audio_config_path() -> Path:
+    raw = os.getenv("AUDIO_CONFIG_PATH", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    models_dir = Path("/models")
+    if models_dir.is_dir() and os.access(models_dir, os.W_OK):
+        return models_dir / ".audio_config.json"
+    return VOICES_DIR / ".audio_config.json"
+
+
+def _allowed_library_roots() -> list[str]:
+    roots = ["/mnt/nasdisk", "/var/mnt/nasdisk", "/models", str(VOICES_DIR)]
+    seen: set[str] = set()
+    unique: list[str] = []
+    for r in roots:
+        if r not in seen:
+            seen.add(r)
+            unique.append(r)
+    return unique
+
+
+def _read_library_dir() -> str | None:
+    cfg_path = _audio_config_path()
+    if not cfg_path.is_file():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    val = data.get("library_dir")
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return None
+
+
 def _voices_root() -> Path:
+    lib_dir = _read_library_dir()
+    if lib_dir:
+        return Path(lib_dir) / "voices"
     return VOICES_DIR
+
+
+def _clips_root() -> Path:
+    lib_dir = _read_library_dir()
+    if lib_dir:
+        return Path(lib_dir) / "clips"
+    return VOICES_DIR / "_clips"
 
 
 def _models_root() -> Path:
@@ -569,6 +614,24 @@ def _slugify_voice_id(name: str) -> str:
     if slug and _VOICE_ID_RE.match(slug):
         return slug[:64]
     return f"voice-{uuid.uuid4().hex[:8]}"
+
+
+def _sanitize_category(raw: str | None) -> tuple[str, str]:
+    """Return (display_label, fs_slug) for a category string."""
+    label = (raw or "").strip()[:64]
+    if not label:
+        return "", ""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", label.lower()).strip("-._")
+    if not slug or ".." in slug or slug in ("_clips", "_uncategorized"):
+        raise HTTPException(400, f"Invalid category: {raw!r}")
+    return label, slug
+
+
+def _slugify_clip_id(name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", (name or "").strip().lower()).strip("-._")
+    prefix = slug[:48] if slug else "clip"
+    cid = f"{prefix}-{uuid.uuid4().hex[:8]}"
+    return cid[:64]
 
 
 def _normalize_wav_24k_mono(raw_bytes: bytes) -> tuple[bytes, float]:
@@ -1046,11 +1109,12 @@ async def cleanup_containers() -> None:
 
 
 def _voice_meta(vdir: Path, raw_meta: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Return voice metadata enriched with persistent demo audio fields."""
+    """Return voice metadata enriched with persistent demo audio and category fields."""
     if raw_meta is None:
         meta = json.loads((vdir / "meta.json").read_text(encoding="utf-8"))
     else:
         meta = dict(raw_meta)
+    meta["category"] = meta.get("category") or ""
     meta["has_demo"] = (vdir / "demo.wav").is_file()
     meta["demo_text"] = meta.get("demo_text")
     meta["demo_model"] = meta.get("demo_model")
@@ -1059,9 +1123,25 @@ def _voice_meta(vdir: Path, raw_meta: dict[str, Any] | None = None) -> dict[str,
     return meta
 
 
-def _load_voice(voice_id: str) -> tuple[dict, bytes]:
+def _voice_dir(voice_id: str) -> Path:
+    """Locate a voice directory under _voices_root()/<voice_id> or _voices_root()/<cat_slug>/<voice_id>."""
     _validate_voice_id(voice_id)
-    vdir = _voices_root() / voice_id
+    root = _voices_root()
+    direct = root / voice_id
+    if (direct / "meta.json").is_file() or (direct / "ref.wav").is_file():
+        return direct
+    if root.is_dir():
+        for cat_dir in sorted(root.iterdir(), key=lambda p: p.name):
+            if not cat_dir.is_dir() or cat_dir.name.startswith("_"):
+                continue
+            cand = cat_dir / voice_id
+            if (cand / "meta.json").is_file() or (cand / "ref.wav").is_file():
+                return cand
+    raise HTTPException(404, f"Voice {voice_id!r} not found")
+
+
+def _load_voice(voice_id: str) -> tuple[dict, bytes]:
+    vdir = _voice_dir(voice_id)
     wav_path = vdir / "ref.wav"
     meta_path = vdir / "meta.json"
     if not wav_path.is_file() or not meta_path.is_file():
@@ -1072,6 +1152,22 @@ def _load_voice(voice_id: str) -> tuple[dict, bytes]:
     except OSError as exc:
         raise HTTPException(500, f"Failed to read voice {voice_id!r}: {exc}") from exc
     return meta, wav_bytes
+
+
+def _find_clip(clip_id: str) -> tuple[Path, Path, dict[str, Any]]:
+    """Locate a saved clip's JSON metadata, WAV path, and parsed metadata dict."""
+    _validate_voice_id(clip_id)
+    root = _clips_root()
+    if root.is_dir():
+        for json_path in sorted(root.rglob(f"{clip_id}.json")):
+            wav_path = json_path.with_suffix(".wav")
+            if json_path.is_file() and wav_path.is_file():
+                try:
+                    meta = json.loads(json_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise HTTPException(500, f"Failed to read clip {clip_id!r}: {exc}") from exc
+                return json_path, wav_path, meta
+    raise HTTPException(404, f"Clip {clip_id!r} not found")
 
 
 async def _call_analyzer(path: str, payload: dict) -> dict:
@@ -1212,6 +1308,7 @@ def _engine_summaries() -> list[dict[str, Any]]:
 class VoiceCreateRequest(BaseModel):
     name: str = ""
     voice_id: str | None = None
+    category: str = ""
     ref_text: str = ""
     language: str | None = None
     source_lang: str | None = None
@@ -1219,6 +1316,41 @@ class VoiceCreateRequest(BaseModel):
     wav_b64: str | None = None
     start_s: float = Field(default=0.0, ge=0.0)
     duration_s: float = Field(default=10.0, ge=1.0, le=30.0)
+
+
+class VoicePatchRequest(BaseModel):
+    category: str | None = None
+    name: str | None = None
+
+
+class LibraryConfigRequest(BaseModel):
+    library_dir: str = ""
+
+
+class ClipCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    category: str = ""
+    wav_b64: str = Field(..., min_length=1)
+    text: str = ""
+    model: str = ""
+    variant: str | None = None
+    mode: str = "base"
+    device: str = "auto"
+    language: str = "es"
+    region: str = "neutral"
+    instruct: str | None = None
+    voice_id: str | None = None
+    voice_name: str | None = None
+    speaker: str | None = None
+    nfe_step: int | None = None
+    speed: float | None = None
+    cross_fade_duration: float | None = None
+    metrics: dict[str, Any] | None = None
+
+
+class ClipPatchRequest(BaseModel):
+    category: str | None = None
+    name: str | None = None
 
 
 class SpeechRequest(BaseModel):
@@ -1297,20 +1429,86 @@ def build_router(host: Any) -> APIRouter:
         _require_enabled()
         return {"engines": _engine_summaries()}
 
+    @router.get("/library/config")
+    async def get_library_config(request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        return {
+            "library_dir": _read_library_dir(),
+            "voices_dir": str(_voices_root()),
+            "clips_dir": str(_clips_root()),
+            "allowed_roots": _allowed_library_roots(),
+        }
+
+    @router.post("/library/config")
+    async def set_library_config(req: LibraryConfigRequest, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        raw = req.library_dir.strip()
+        if not raw:
+            raise HTTPException(400, "library_dir must not be empty")
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            raise HTTPException(400, "library_dir must be an absolute path")
+        resolved = candidate.resolve(strict=False)
+        allowed = _allowed_library_roots()
+        allowed_resolved = [Path(r).resolve(strict=False) for r in allowed]
+        if not any(resolved == root or resolved.is_relative_to(root) for root in allowed_resolved):
+            raise HTTPException(400, f"library_dir must be under allowed roots: {allowed}")
+
+        voices_sub = resolved / "voices"
+        clips_sub = resolved / "clips"
+        try:
+            voices_sub.mkdir(parents=True, exist_ok=True)
+            clips_sub.mkdir(parents=True, exist_ok=True)
+            if not os.access(voices_sub, os.W_OK) or not os.access(clips_sub, os.W_OK):
+                raise PermissionError("voices or clips directory is not writable")
+            cfg_path = _audio_config_path()
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(json.dumps({"library_dir": str(resolved)}, indent=2), encoding="utf-8")
+        except OSError as exc:
+            raise HTTPException(400, f"library_dir is not writable: {exc}") from exc
+
+        return {
+            "library_dir": str(resolved),
+            "voices_dir": str(_voices_root()),
+            "clips_dir": str(_clips_root()),
+            "allowed_roots": allowed,
+        }
+
     @router.get("/voices")
-    async def list_voices(request: Request):
+    async def list_voices(request: Request, category: str | None = None):
         _host.check_auth(request)
         _require_enabled()
         root = _voices_root()
         voices: list[dict] = []
         if root.is_dir():
             for entry in sorted(root.iterdir(), key=lambda p: p.name):
+                if not entry.is_dir() or entry.name.startswith("_"):
+                    continue
                 meta_path = entry / "meta.json"
-                if entry.is_dir() and meta_path.is_file():
+                if meta_path.is_file():
                     try:
                         voices.append(_voice_meta(entry))
                     except (OSError, json.JSONDecodeError):
                         continue
+                else:
+                    for sub in sorted(entry.iterdir(), key=lambda p: p.name):
+                        sub_meta = sub / "meta.json"
+                        if sub.is_dir() and sub_meta.is_file():
+                            try:
+                                voices.append(_voice_meta(sub))
+                            except (OSError, json.JSONDecodeError):
+                                continue
+        if category is not None and category.strip():
+            cat_label, cat_slug = _sanitize_category(category)
+            voices = [
+                v
+                for v in voices
+                if (v.get("category") or "").strip().lower() == cat_label.lower()
+                or _sanitize_category(v.get("category"))[1] == cat_slug
+            ]
+        voices.sort(key=lambda v: str(v.get("voice_id") or ""))
         return {"voices": voices}
 
     @router.post("/voices")
@@ -1322,6 +1520,7 @@ def build_router(host: Any) -> APIRouter:
             raw_audio, fields = _parse_multipart_voice(request.headers["content-type"], await request.body())
             name = fields.get("name", "")
             voice_id = fields.get("voice_id") or _slugify_voice_id(name or "voice")
+            category_raw = fields.get("category") or ""
             ref_text = fields.get("ref_text") or ""
             language = fields.get("language") or None
             source_lang = fields.get("source_lang")
@@ -1336,6 +1535,7 @@ def build_router(host: Any) -> APIRouter:
                 raise HTTPException(400, "Request body must be a JSON object")
             name = str(body.get("name") or "")
             voice_id = str(body.get("voice_id") or _slugify_voice_id(name or "voice"))
+            category_raw = str(body.get("category") or "")
             ref_text = str(body.get("ref_text") or "")
             language = body.get("language")
             source_lang = body.get("source_lang")
@@ -1354,6 +1554,7 @@ def build_router(host: Any) -> APIRouter:
                 raise HTTPException(400, "Provide 'wav_b64', 'url', or multipart 'file'")
 
         _validate_voice_id(voice_id)
+        cat_label, cat_slug = _sanitize_category(category_raw)
         norm_wav, duration_s = _normalize_wav_24k_mono(raw_audio)
 
         if not ref_text.strip():
@@ -1366,12 +1567,13 @@ def build_router(host: Any) -> APIRouter:
             if not language or str(language).strip().lower() == "auto":
                 language = tr.get("language")
 
-        vdir = _voices_root() / voice_id
+        vdir = (_voices_root() / cat_slug / voice_id) if cat_slug else (_voices_root() / voice_id)
         vdir.mkdir(parents=True, exist_ok=True)
         (vdir / "ref.wav").write_bytes(norm_wav)
         meta = {
             "voice_id": voice_id,
             "name": name or voice_id,
+            "category": cat_label,
             "ref_text": ref_text,
             "language": language,
             "duration_s": duration_s,
@@ -1379,6 +1581,38 @@ def build_router(host: Any) -> APIRouter:
         }
         (vdir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         return JSONResponse(_voice_meta(vdir, meta), status_code=201)
+
+    @router.patch("/voices/{voice_id}")
+    async def patch_voice(voice_id: str, req: VoicePatchRequest, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        vdir = _voice_dir(voice_id)
+        meta_path = vdir / "meta.json"
+        if not meta_path.is_file():
+            raise HTTPException(404, f"Voice {voice_id!r} not found")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+        if req.name is not None:
+            meta["name"] = req.name.strip() or voice_id
+
+        if req.category is not None:
+            cat_label, cat_slug = _sanitize_category(req.category)
+            meta["category"] = cat_label
+            root = _voices_root()
+            target_dir = (root / cat_slug / voice_id) if cat_slug else (root / voice_id)
+            if target_dir != vdir:
+                if target_dir.exists():
+                    raise HTTPException(409, f"Voice {voice_id!r} already exists in target category")
+                target_dir.parent.mkdir(parents=True, exist_ok=True)
+                old_parent = vdir.parent
+                shutil.move(str(vdir), str(target_dir))
+                if old_parent != root and old_parent.is_dir() and not any(old_parent.iterdir()):
+                    old_parent.rmdir()
+                vdir = target_dir
+                meta_path = vdir / "meta.json"
+
+        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return _voice_meta(vdir, meta)
 
     @router.get("/voices/{voice_id}/audio")
     async def get_voice_audio(voice_id: str, request: Request):
@@ -1391,8 +1625,8 @@ def build_router(host: Any) -> APIRouter:
     async def get_voice_demo(voice_id: str, request: Request):
         _host.check_auth(request)
         _require_enabled()
-        _load_voice(voice_id)
-        demo_path = _voices_root() / voice_id / "demo.wav"
+        vdir = _voice_dir(voice_id)
+        demo_path = vdir / "demo.wav"
         if not demo_path.is_file():
             raise HTTPException(404, f"Demo audio for voice {voice_id!r} not found")
         return Response(content=demo_path.read_bytes(), media_type="audio/wav")
@@ -1415,7 +1649,7 @@ def build_router(host: Any) -> APIRouter:
             variant=req.variant,
             instruct=req.instruct,
         )
-        vdir = _voices_root() / voice_id
+        vdir = _voice_dir(voice_id)
         (vdir / "demo.wav").write_bytes(synth["wav_bytes"])
         meta_path = vdir / "meta.json"
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -1430,12 +1664,143 @@ def build_router(host: Any) -> APIRouter:
     async def delete_voice(voice_id: str, request: Request):
         _host.check_auth(request)
         _require_enabled()
-        _validate_voice_id(voice_id)
-        vdir = _voices_root() / voice_id
-        if not vdir.is_dir():
-            raise HTTPException(404, f"Voice {voice_id!r} not found")
+        vdir = _voice_dir(voice_id)
+        root = _voices_root()
+        old_parent = vdir.parent
         shutil.rmtree(vdir)
+        if old_parent != root and old_parent.is_dir() and not any(old_parent.iterdir()):
+            old_parent.rmdir()
         return {"status": "deleted", "voice_id": voice_id}
+
+    @router.get("/clips")
+    async def list_clips(request: Request, category: str | None = None):
+        _host.check_auth(request)
+        _require_enabled()
+        root = _clips_root()
+        all_clips: list[dict[str, Any]] = []
+        categories_set: set[str] = set()
+        if root.is_dir():
+            for json_path in sorted(root.rglob("*.json")):
+                if not json_path.with_suffix(".wav").is_file():
+                    continue
+                try:
+                    meta = json.loads(json_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(meta, dict) or not meta.get("clip_id"):
+                    continue
+                cat = (meta.get("category") or "").strip()
+                if cat:
+                    categories_set.add(cat)
+                all_clips.append(meta)
+
+        if category is not None and category.strip():
+            cat_label, cat_slug = _sanitize_category(category)
+            clips = [
+                c
+                for c in all_clips
+                if (c.get("category") or "").strip().lower() == cat_label.lower()
+                or _sanitize_category(c.get("category"))[1] == cat_slug
+            ]
+        else:
+            clips = all_clips
+
+        clips.sort(key=lambda c: (-int(c.get("created_at") or 0), str(c.get("clip_id") or "")))
+        return {"clips": clips, "categories": sorted(categories_set)}
+
+    @router.post("/clips")
+    async def create_clip(req: ClipCreateRequest, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        try:
+            wav_bytes = base64.b64decode(req.wav_b64, validate=True)
+        except Exception as exc:
+            raise HTTPException(400, f"Invalid base64 wav_b64: {exc}") from exc
+        if not wav_bytes:
+            raise HTTPException(400, "Empty wav_b64 payload")
+
+        cat_label, cat_slug = _sanitize_category(req.category)
+        clip_id = _slugify_clip_id(req.name)
+        target_dir = _clips_root() / (cat_slug or "_uncategorized")
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        wav_path = target_dir / f"{clip_id}.wav"
+        json_path = target_dir / f"{clip_id}.json"
+        wav_path.write_bytes(wav_bytes)
+        meta: dict[str, Any] = {
+            "clip_id": clip_id,
+            "name": req.name.strip(),
+            "category": cat_label,
+            "text": req.text,
+            "model": req.model,
+            "variant": req.variant,
+            "mode": req.mode,
+            "device": req.device,
+            "language": req.language,
+            "region": req.region,
+            "instruct": req.instruct,
+            "voice_id": req.voice_id,
+            "voice_name": req.voice_name,
+            "speaker": req.speaker,
+            "nfe_step": req.nfe_step,
+            "speed": req.speed,
+            "cross_fade_duration": req.cross_fade_duration,
+            "metrics": req.metrics,
+            "duration_s": round(_wav_duration_s(wav_bytes), 3),
+            "created_at": int(time.time()),
+        }
+        json_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return JSONResponse(meta, status_code=201)
+
+    @router.get("/clips/{clip_id}/audio")
+    async def get_clip_audio(clip_id: str, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        _json_path, wav_path, _meta = _find_clip(clip_id)
+        return Response(content=wav_path.read_bytes(), media_type="audio/wav")
+
+    @router.patch("/clips/{clip_id}")
+    async def patch_clip(clip_id: str, req: ClipPatchRequest, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        json_path, wav_path, meta = _find_clip(clip_id)
+
+        if req.name is not None:
+            cleaned_name = req.name.strip()
+            if cleaned_name:
+                meta["name"] = cleaned_name
+
+        if req.category is not None:
+            cat_label, cat_slug = _sanitize_category(req.category)
+            meta["category"] = cat_label
+            root = _clips_root()
+            target_dir = root / (cat_slug or "_uncategorized")
+            if target_dir != json_path.parent:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                new_wav = target_dir / wav_path.name
+                new_json = target_dir / json_path.name
+                old_parent = json_path.parent
+                shutil.move(str(wav_path), str(new_wav))
+                shutil.move(str(json_path), str(new_json))
+                if old_parent != root and old_parent.is_dir() and not any(old_parent.iterdir()):
+                    old_parent.rmdir()
+                json_path = new_json
+
+        json_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return meta
+
+    @router.delete("/clips/{clip_id}")
+    async def delete_clip(clip_id: str, request: Request):
+        _host.check_auth(request)
+        _require_enabled()
+        json_path, wav_path, _meta = _find_clip(clip_id)
+        root = _clips_root()
+        old_parent = json_path.parent
+        wav_path.unlink(missing_ok=True)
+        json_path.unlink(missing_ok=True)
+        if old_parent != root and old_parent.is_dir() and not any(old_parent.iterdir()):
+            old_parent.rmdir()
+        return {"status": "deleted", "clip_id": clip_id}
 
     @router.post("/transcribe")
     async def transcribe(req: TranscribeRequest, request: Request):

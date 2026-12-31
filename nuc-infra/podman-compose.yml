@@ -107,6 +107,7 @@ services:
       # Fix 12: plain mount, no :z — do not SELinux-relabel a socket
       - /run/user/1000/podman/podman.sock:/run/podman/podman.sock
       - ${MODELS_HOST_DIR:-./data/models}:/models:z
+      - /var/mnt/nasdisk:/mnt/nasdisk
       - ./data/api_keys.txt:/app/api_keys.txt:z
       # Engine cache dir at the SAME path as on the host: the wrapper creates <dir>/<engine>
       # (podman run -v uses host paths) before starting strata/rstrata.
