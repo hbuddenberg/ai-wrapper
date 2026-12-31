@@ -142,7 +142,7 @@ def test_instruct_prefers_instruct2(server):
     })
     assert r.status_code == 200, r.text
     assert [c["method"] for c in FakeModel.calls] == ["instruct2"]
-    assert FakeModel.calls[0]["instruct_text"] == "habla alegre<|endofprompt|>"
+    assert FakeModel.calls[0]["instruct_text"] == "You are a helpful assistant. habla alegre<|endofprompt|>"
 
 
 def test_instruct_ignored_when_method_missing(server, monkeypatch):

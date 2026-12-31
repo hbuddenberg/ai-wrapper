@@ -99,7 +99,7 @@ def _run_inference(tts: Any, req: "SpeechRequest", prompt_wav: str) -> np.ndarra
     """Select instruct2 / zero-shot / cross-lingual and concatenate the yielded chunks."""
     instruct = (req.instruct or "").strip()
     if instruct and hasattr(tts, "inference_instruct2"):
-        instruct_text = instruct if "<|endofprompt|>" in instruct else instruct + "<|endofprompt|>"
+        instruct_text = instruct if "<|endofprompt|>" in instruct else f"You are a helpful assistant. {instruct}<|endofprompt|>"
         chunks = tts.inference_instruct2(req.input, instruct_text, prompt_wav, stream=False, speed=req.speed)
     elif req.ref_text.strip():
         prompt_text = _cosy3_conditioned(COSY3_PROMPT_PREFIX, req.ref_text.strip())
