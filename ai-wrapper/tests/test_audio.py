@@ -1220,19 +1220,54 @@ def test_qwen_language_codes_map_to_codec_names():
     assert audio._qwen_language_name(None) == "auto"
 
 
-def test_qwen_tts_rejects_gpu_device(monkeypatch):
+def test_qwen_tts_gpu_device_uses_cuda_image_and_swap(monkeypatch, tmp_path):
+    qwen_dir = tmp_path / "models" / "qwen-tts"
+    qwen_dir.mkdir(parents=True)
+    (qwen_dir / "qwen-talker-1.7b-base-Q4_K_M.gguf").write_bytes(b"gguf")
+    (qwen_dir / "qwen-tokenizer-12hz-Q8_0.gguf").write_bytes(b"codec")
+    podman_calls = []
+    gen_wav = _make_wav_bytes(0.2)
+
+    async def fake_podman(*args, timeout=None):
+        podman_calls.append(args)
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    async def fake_post(url, kwargs):
+        if url.endswith("/v1/audio/speech"):
+            return httpx.Response(
+                200,
+                content=gen_wav,
+                headers={"content-type": "audio/wav", "X-Audio-Duration-S": "0.200"},
+                request=httpx.Request("POST", url),
+            )
+        return httpx.Response(200, json={"text": "hola"}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+    monkeypatch.setattr(main, "active_alias", None)
+
     client = TestClient(main.app, raise_server_exceptions=False)
     wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
     assert client.post(
         "/v1/audio/voices",
         json={"voice_id": "qwen-gpu-v", "wav_b64": wav_b64, "ref_text": "hola"},
     ).status_code == 201
-    r = client.post(
-        "/v1/audio/speech",
-        json={"model": "qwen-tts", "voice": "qwen-gpu-v", "input": "hola", "device": "gpu"},
-    )
-    assert r.status_code == 400
-    assert "CPU only" in r.json()["detail"]
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r = client.post(
+            "/v1/audio/speech",
+            json={"model": "qwen-tts", "voice": "qwen-gpu-v", "input": "hola", "device": "gpu", "mode": "base", "variant": "1.7b-base-q4"},
+        )
+
+    assert r.status_code == 200
+    assert r.headers["x-audio-device"] == "gpu"
+    assert main.active_alias == "audio:qwen-tts:1.7b-base-q4"
+    gpu_runs = [c for c in podman_calls if c and c[0] == "run" and audio.AUDIO_GPU_CONTAINER in c]
+    assert gpu_runs, "qwen GPU container was not started"
+    assert any("localhost/qwen-tts:cuda" in a for a in gpu_runs[0])
+    assert audio._image_for_model("qwen-tts", "auto") == audio.QWEN_TTS_IMAGE
 
 
 def test_qwen_max_new_tokens_is_bounded():

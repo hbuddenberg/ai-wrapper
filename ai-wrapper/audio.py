@@ -234,6 +234,7 @@ AUDIO_ENABLED: bool = _env_bool("AUDIO_ENABLED", True)
 AUDIO_DEFAULT_MODEL: str = os.getenv("AUDIO_DEFAULT_MODEL", "f5-spanish")
 AUDIO_DEVICE: str = os.getenv("AUDIO_DEVICE", "auto")
 QWEN_TTS_IMAGE: str = os.getenv("QWEN_TTS_IMAGE", "localhost/qwen-tts:cpu")
+QWEN_TTS_GPU_IMAGE: str = os.getenv("QWEN_TTS_GPU_IMAGE", "localhost/qwen-tts:cuda")
 F5_TTS_IMAGE: str = os.getenv("F5_TTS_IMAGE", "localhost/f5-tts:gpu")
 AUDIO_ANALYZER_IMAGE: str = os.getenv("AUDIO_ANALYZER_IMAGE", "localhost/audio-analyzer:cpu")
 CHATTERBOX_IMAGE: str = os.getenv("CHATTERBOX_IMAGE", "localhost/chatterbox:gpu")
@@ -1101,17 +1102,17 @@ def _resolve_device(model: str, device: str) -> str:
         raise HTTPException(400, f"Invalid device {device!r}; expected 'auto', 'cpu', or 'gpu'")
     if device == "auto":
         return "cpu" if model == "qwen-tts" else "gpu"
-    if device == "gpu" and model == "qwen-tts":
-        raise HTTPException(400, "qwen-tts runs on CPU only; use device 'cpu' or 'auto'")
     if device in ("cpu", "gpu"):
         return device
     raise HTTPException(400, f"Invalid device {device!r}; expected 'auto', 'cpu', or 'gpu'")
 
 
-def _image_for_model(model: str) -> str:
+def _image_for_model(model: str, device: str = "auto") -> str:
     if model in ENGINE_MODEL_DIRS:
         return AUDIO_ENGINE_PROFILES[model]["image"]
-    return QWEN_TTS_IMAGE if model == "qwen-tts" else F5_TTS_IMAGE
+    if model == "qwen-tts":
+        return QWEN_TTS_GPU_IMAGE if device == "gpu" else QWEN_TTS_IMAGE
+    return F5_TTS_IMAGE
 
 
 def _engine_for_model(model: str) -> str | None:
@@ -1504,7 +1505,7 @@ def build_router(host: Any) -> APIRouter:
             )
 
         target_device = _resolve_device(target_model, device)
-        image = _image_for_model(target_model)
+        image = _image_for_model(target_model, target_device)
         payload: dict[str, Any] = {
             "model": target_model,
             "input": text,
