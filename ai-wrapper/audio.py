@@ -1190,6 +1190,7 @@ def _voice_meta(vdir: Path, raw_meta: dict[str, Any] | None = None) -> dict[str,
     meta["demo_model"] = meta.get("demo_model")
     meta["demo_language"] = meta.get("demo_language")
     meta["demo_duration_s"] = meta.get("demo_duration_s")
+    meta["best_profile"] = meta.get("best_profile")
     return meta
 
 
@@ -1391,6 +1392,7 @@ class VoiceCreateRequest(BaseModel):
 class VoicePatchRequest(BaseModel):
     category: str | None = None
     name: str | None = None
+    best_profile: dict[str, Any] | None = None
 
 
 class LibraryConfigRequest(BaseModel):
@@ -1448,6 +1450,59 @@ class SpeechRequest(BaseModel):
 class VoiceDemoRequest(BaseModel):
     text: str | None = None
     model: str = "f5-tts"
+    language: str = "es"
+    device: str = "auto"
+    variant: str | None = None
+    instruct: str | None = None
+
+
+AUTO_TUNE_CANDIDATES: dict[str, list[dict[str, Any]]] = {
+    "f5-tts": [
+        {"nfe_step": 32, "cfg_strength": 2.0, "speed": 1.0, "cross_fade_duration": 0.15},
+        {"nfe_step": 48, "cfg_strength": 1.5, "speed": 0.96, "cross_fade_duration": 0.2},
+        {"nfe_step": 64, "cfg_strength": 1.2, "speed": 0.92, "cross_fade_duration": 0.25},
+    ],
+    "cosyvoice": [
+        {"speed": 1.0},
+        {"speed": 0.95},
+        {"speed": 1.05},
+    ],
+    "chatterbox": [
+        {"exaggeration": 0.5, "cfg_weight": 0.5, "temperature": 0.8, "speed": 1.0},
+        {"exaggeration": 0.35, "cfg_weight": 0.65, "temperature": 0.65, "speed": 0.97},
+        {"exaggeration": 0.65, "cfg_weight": 0.4, "temperature": 0.75, "speed": 1.0},
+    ],
+    "qwen-tts": [
+        {"temperature": 0.7, "top_p": 0.9, "speed": 1.0},
+        {"temperature": 0.5, "top_p": 0.85, "speed": 0.97},
+        {"temperature": 0.85, "top_p": 0.95, "speed": 1.0},
+    ],
+    "fish-s2": [
+        {"temperature": 0.7, "top_p": 0.8, "speed": 1.0},
+        {"temperature": 0.5, "top_p": 0.7, "speed": 0.97},
+        {"temperature": 0.85, "top_p": 0.9, "speed": 1.0},
+    ],
+    "zonos3": [
+        {"seed": 42, "speed": 1.0},
+        {"seed": 1337, "speed": 0.97},
+        {"seed": 2025, "speed": 1.0},
+    ],
+}
+
+
+class AutoTuneRequest(BaseModel):
+    voice: str = Field(..., min_length=1)
+    input: str = Field(..., min_length=1)
+    model: str = "f5-tts"
+    device: str = "auto"
+    language: str = "es"
+    instruct: str | None = None
+    region: str = "neutral"
+    max_attempts: int = Field(default=3, ge=1, le=5)
+    min_similarity: float = Field(default=0.85, ge=0.0, le=1.0)
+    max_wer: float = Field(default=0.15, ge=0.0, le=2.0)
+    max_f0_delta: float = Field(default=1.2, ge=0.0, le=12.0)
+    save_profile: bool = False
     language: str = "es"
     device: str = "auto"
     variant: str | None = None
@@ -1677,6 +1732,9 @@ def build_router(host: Any) -> APIRouter:
 
         if req.name is not None:
             meta["name"] = req.name.strip() or voice_id
+
+        if req.best_profile is not None:
+            meta["best_profile"] = req.best_profile
 
         if req.category is not None:
             cat_label, cat_slug = _sanitize_category(req.category)
@@ -1942,6 +2000,7 @@ def build_router(host: Any) -> APIRouter:
         top_p: float | None = None,
         seed: int | None = None,
         use_ref_text: bool = True,
+        analyze: bool = False,
     ) -> dict[str, Any]:
         global _gpu_audio_container_active, _cpu_tts_started, _cpu_tts_last_used
         engine_id = _engine_for_model(model)
@@ -2138,7 +2197,48 @@ def build_router(host: Any) -> APIRouter:
             "target_model": target_model,
             "target_device": target_device,
             "ref_wav_b64": ref_wav_b64,
+            "metrics": (
+                await _call_analyzer(
+                    "/compare",
+                    {
+                        "ref_wav_b64": ref_wav_b64,
+                        "gen_wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
+                        "expected_text": text,
+                    },
+                )
+                if analyze and ref_wav_b64
+                else None
+            ),
         }
+
+    def _extract_f0_delta(metrics: dict[str, Any]) -> float:
+        """Compute absolute F0 median delta in semitones from analyzer metrics."""
+        if metrics.get("f0_delta") is not None:
+            return abs(float(metrics["f0_delta"]))
+        if metrics.get("f0_delta_semitones") is not None:
+            return abs(float(metrics["f0_delta_semitones"]))
+        ref_f0 = metrics.get("ref_f0_median_hz")
+        gen_f0 = metrics.get("gen_f0_median_hz")
+        if ref_f0 is not None and gen_f0 is not None and float(ref_f0) > 0 and float(gen_f0) > 0:
+            return abs(12.0 * math.log2(float(gen_f0) / float(ref_f0)))
+        return 0.0
+
+    def _score_auto_tune_attempt(
+        metrics: dict[str, Any], req: AutoTuneRequest
+    ) -> tuple[bool, float, dict[str, Any]]:
+        """Evaluate quality thresholds and composite score for one auto-tune attempt."""
+        sim = float(metrics["speaker_similarity"]) if metrics.get("speaker_similarity") is not None else 0.0
+        wer = float(metrics["wer"]) if metrics.get("wer") is not None else 1.0
+        f0_delta = _extract_f0_delta(metrics)
+        passed = sim >= req.min_similarity and wer <= req.max_wer and f0_delta <= req.max_f0_delta
+        score = sim - 0.5 * wer - 0.1 * f0_delta
+        scored_metrics = {
+            **metrics,
+            "f0_delta_semitones": round(f0_delta, 4),
+            "score": round(score, 6),
+            "passed": passed,
+        }
+        return passed, score, scored_metrics
 
     @router.post("/speech")
     async def speech(req: SpeechRequest, request: Request):
@@ -2164,6 +2264,7 @@ def build_router(host: Any) -> APIRouter:
             top_p=req.top_p,
             seed=req.seed,
             use_ref_text=req.use_ref_text,
+            analyze=req.analyze,
         )
         wav_bytes = synth["wav_bytes"]
         headers = {
@@ -2174,18 +2275,90 @@ def build_router(host: Any) -> APIRouter:
             "X-Audio-Device": synth["target_device"],
         }
 
-        if req.analyze and synth["ref_wav_b64"]:
-            metrics = await _call_analyzer(
-                "/compare",
-                {
-                    "ref_wav_b64": synth["ref_wav_b64"],
-                    "gen_wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
-                    "expected_text": req.input,
-                },
-            )
-            headers["X-Audio-Metrics"] = json.dumps(metrics)
+        if synth["metrics"] is not None:
+            headers["X-Audio-Metrics"] = json.dumps(synth["metrics"])
 
         return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
+
+    @router.post("/auto-tune")
+    async def auto_tune(req: AutoTuneRequest, request: Request):
+        """Run deterministic sequential parameter tuning for voice cloning."""
+        _host.check_auth(request)
+        _require_enabled()
+
+        voice_id = req.voice.strip()
+        vdir = _voice_dir(voice_id)
+        engine_id = _engine_for_model(req.model)
+        if req.model not in AUDIO_MODELS or engine_id is None:
+            raise HTTPException(400, f"Unsupported audio model {req.model!r}; available: {list(AUDIO_MODELS)}")
+
+        candidates = AUTO_TUNE_CANDIDATES.get(engine_id, [{}])[: req.max_attempts]
+        results: list[dict[str, Any]] = []
+        best_idx: int | None = None
+
+        for idx, params in enumerate(candidates):
+            synth = await _synthesize_speech(
+                voice_id=voice_id,
+                text=req.input,
+                model=req.model,
+                device=req.device,
+                language=req.language,
+                instruct=req.instruct,
+                analyze=True,
+                **params,
+            )
+            metrics = synth.get("metrics") or {}
+            passed, score, scored_metrics = _score_auto_tune_attempt(metrics, req)
+            entry = {
+                "attempt_index": idx,
+                "params": dict(params),
+                "metrics": scored_metrics,
+                "score": round(score, 6),
+                "passed": passed,
+                "wav_bytes": synth["wav_bytes"],
+            }
+            results.append(entry)
+            if passed:
+                best_idx = idx
+                break
+
+        if best_idx is None:
+            best_idx = max(range(len(results)), key=lambda i: (results[i]["score"], -i))
+
+        best = results[best_idx]
+        if req.save_profile:
+            meta_path = vdir / "meta.json"
+            if meta_path.is_file():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                meta["best_profile"] = {
+                    "model": req.model,
+                    "language": req.language,
+                    "region": req.region,
+                    "params": best["params"],
+                    "metrics": best["metrics"],
+                    "score": best["score"],
+                    "passed": best["passed"],
+                }
+                meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+        return {
+            "passed": best["passed"],
+            "attempts_run": len(results),
+            "best_attempt_index": best_idx,
+            "best_params": best["params"],
+            "best_metrics": best["metrics"],
+            "wav_b64": base64.b64encode(best["wav_bytes"]).decode("ascii"),
+            "history": [
+                {
+                    "attempt_index": r["attempt_index"],
+                    "params": r["params"],
+                    "metrics": r["metrics"],
+                    "score": r["score"],
+                    "passed": r["passed"],
+                }
+                for r in results
+            ],
+        }
 
     @router.post("/adapt-text")
     async def adapt_text(req: AdaptTextRequest, request: Request):

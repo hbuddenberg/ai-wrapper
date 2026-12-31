@@ -2135,3 +2135,197 @@ def test_f5_cpu_device_rejected(monkeypatch, tmp_path):
     assert r.json()["detail"] == "f5-spanish runs on GPU only; use device 'auto' or 'gpu'"
     assert seen == []
     assert main.active_alias is None
+
+
+def test_patch_voice_saves_and_returns_best_profile(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "_podman_exec", lambda *a, **kw: (0, "", ""))
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+
+    created = client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "bp-v1", "wav_b64": wav_b64, "ref_text": "hola"},
+    )
+    assert created.status_code == 201
+    assert created.json()["best_profile"] is None
+
+    profile = {
+        "model": "f5-tts",
+        "language": "es",
+        "params": {"nfe_step": 48, "cfg_strength": 1.5},
+        "score": 0.89,
+        "passed": True,
+    }
+    patched = client.patch("/v1/audio/voices/bp-v1", json={"best_profile": profile})
+    assert patched.status_code == 200
+    assert patched.json()["best_profile"] == profile
+
+    listed = client.get("/v1/audio/voices")
+    assert listed.status_code == 200
+    match = [v for v in listed.json()["voices"] if v["voice_id"] == "bp-v1"]
+    assert len(match) == 1
+    assert match[0]["best_profile"] == profile
+
+
+def test_auto_tune_stops_early_on_passing_attempt(monkeypatch, tmp_path):
+    f5_dir = tmp_path / "models" / "f5-spanish"
+    f5_dir.mkdir(parents=True)
+    (f5_dir / "model_1250000.safetensors").write_bytes(b"w")
+    (f5_dir / "vocab.txt").write_text("a\n", encoding="utf-8")
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+    monkeypatch.setattr(main, "active_alias", None)
+
+    attempt_wavs = [
+        _make_wav_bytes(duration_s=0.10),
+        _make_wav_bytes(duration_s=0.20),
+        _make_wav_bytes(duration_s=0.30),
+    ]
+    compare_results = [
+        {
+            "speaker_similarity": 0.70,
+            "wer": 0.10,
+            "ref_f0_median_hz": 180.0,
+            "gen_f0_median_hz": 180.0,
+        },
+        {
+            "speaker_similarity": 0.90,
+            "wer": 0.05,
+            "ref_f0_median_hz": 180.0,
+            "gen_f0_median_hz": 182.0,
+        },
+        {
+            "speaker_similarity": 0.95,
+            "wer": 0.01,
+            "ref_f0_median_hz": 180.0,
+            "gen_f0_median_hz": 180.0,
+        },
+    ]
+    synth_calls: list[dict] = []
+    compare_idx = 0
+
+    async def fake_post(url, kwargs):
+        nonlocal compare_idx
+        if url.endswith("/v1/audio/speech"):
+            idx = len(synth_calls)
+            synth_calls.append(kwargs["json"])
+            return httpx.Response(200, content=attempt_wavs[idx], request=httpx.Request("POST", url))
+        if url.endswith("/compare"):
+            res = compare_results[compare_idx]
+            compare_idx += 1
+            return httpx.Response(200, json=res, request=httpx.Request("POST", url))
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    client = TestClient(main.app, raise_server_exceptions=True)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "at-v1", "wav_b64": wav_b64, "ref_text": "hola"},
+    ).status_code == 201
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r = client.post(
+            "/v1/audio/auto-tune",
+            json={
+                "voice": "at-v1",
+                "input": "hola mundo",
+                "model": "f5-tts",
+                "max_attempts": 3,
+                "save_profile": False,
+            },
+        )
+
+    assert r.status_code == 200
+    data = r.json()
+    assert data["passed"] is True
+    assert data["attempts_run"] == 2
+    assert data["best_attempt_index"] == 1
+    assert data["best_params"] == audio.AUTO_TUNE_CANDIDATES["f5-tts"][1]
+    assert len(data["history"]) == 2
+    assert base64.b64decode(data["wav_b64"]) == attempt_wavs[1]
+
+    voices = client.get("/v1/audio/voices").json()["voices"]
+    v = [item for item in voices if item["voice_id"] == "at-v1"][0]
+    assert v["best_profile"] is None
+
+
+def test_auto_tune_picks_highest_score_and_persists_profile(monkeypatch, tmp_path):
+    f5_dir = tmp_path / "models" / "f5-spanish"
+    f5_dir.mkdir(parents=True)
+    (f5_dir / "model_1250000.safetensors").write_bytes(b"w")
+    (f5_dir / "vocab.txt").write_text("a\n", encoding="utf-8")
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "_host_mem_total_mib", lambda: 16384)
+    monkeypatch.setattr(main, "active_alias", None)
+
+    attempt_wavs = [
+        _make_wav_bytes(duration_s=0.10),
+        _make_wav_bytes(duration_s=0.20),
+        _make_wav_bytes(duration_s=0.30),
+    ]
+    compare_results = [
+        {"speaker_similarity": 0.70, "wer": 0.10, "ref_f0_median_hz": 180.0, "gen_f0_median_hz": 180.0},
+        {"speaker_similarity": 0.82, "wer": 0.04, "ref_f0_median_hz": 180.0, "gen_f0_median_hz": 180.0},
+        {"speaker_similarity": 0.80, "wer": 0.20, "ref_f0_median_hz": 180.0, "gen_f0_median_hz": 180.0},
+    ]
+    synth_idx = 0
+    compare_idx = 0
+
+    async def fake_post(url, kwargs):
+        nonlocal synth_idx, compare_idx
+        if url.endswith("/v1/audio/speech"):
+            wav = attempt_wavs[synth_idx]
+            synth_idx += 1
+            return httpx.Response(200, content=wav, request=httpx.Request("POST", url))
+        if url.endswith("/compare"):
+            res = compare_results[compare_idx]
+            compare_idx += 1
+            return httpx.Response(200, json=res, request=httpx.Request("POST", url))
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    client = TestClient(main.app, raise_server_exceptions=True)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    assert client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "at-v2", "wav_b64": wav_b64, "ref_text": "hola"},
+    ).status_code == 201
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r = client.post(
+            "/v1/audio/auto-tune",
+            json={
+                "voice": "at-v2",
+                "input": "hola mundo",
+                "model": "f5-tts",
+                "min_similarity": 0.95,
+                "save_profile": True,
+            },
+        )
+
+    assert r.status_code == 200
+    data = r.json()
+    assert data["passed"] is False
+    assert data["attempts_run"] == 3
+    assert data["best_attempt_index"] == 1
+    assert data["best_params"] == audio.AUTO_TUNE_CANDIDATES["f5-tts"][1]
+    assert len(data["history"]) == 3
+    assert base64.b64decode(data["wav_b64"]) == attempt_wavs[1]
+
+    voices = client.get("/v1/audio/voices").json()["voices"]
+    v = [item for item in voices if item["voice_id"] == "at-v2"][0]
+    assert v["best_profile"] is not None
+    assert v["best_profile"]["model"] == "f5-tts"
+    assert v["best_profile"]["params"] == audio.AUTO_TUNE_CANDIDATES["f5-tts"][1]
+    assert v["best_profile"]["passed"] is False
