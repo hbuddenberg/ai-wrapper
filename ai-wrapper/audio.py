@@ -1496,6 +1496,7 @@ class AutoTuneRequest(BaseModel):
     model: str = "f5-tts"
     device: str = "auto"
     language: str = "es"
+    variant: str | None = None
     instruct: str | None = None
     region: str = "neutral"
     max_attempts: int = Field(default=3, ge=1, le=5)
@@ -1503,10 +1504,6 @@ class AutoTuneRequest(BaseModel):
     max_wer: float = Field(default=0.15, ge=0.0, le=2.0)
     max_f0_delta: float = Field(default=1.2, ge=0.0, le=12.0)
     save_profile: bool = False
-    language: str = "es"
-    device: str = "auto"
-    variant: str | None = None
-    instruct: str | None = None
 
 
 class AdaptTextRequest(BaseModel):
