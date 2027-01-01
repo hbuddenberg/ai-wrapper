@@ -1,5 +1,6 @@
 """Unit tests for /v1/audio/* endpoints (mocking podman and httpx)."""
 
+import asyncio
 import base64
 import io
 import json
@@ -1293,7 +1294,7 @@ def test_audio_engines_endpoint_lists_profiles_and_requires_auth(monkeypatch, tm
     r = client.get("/v1/audio/engines")
     assert r.status_code == 200
     engines = r.json()["engines"]
-    assert [e["id"] for e in engines] == ["qwen-tts", "f5-tts", "chatterbox", "fish-openaudio", "cosyvoice", "zonos3", "fish-s2"]
+    assert [e["id"] for e in engines] == ["qwen-tts", "f5-tts", "chatterbox", "cosyvoice", "zonos3", "fish-s2", "seed-vc", "rvc-v2"]
     by_id = {e["id"]: e for e in engines}
     for e in engines:
         assert sorted(e) == ["capabilities", "device", "id", "image", "installed", "label", "modes", "notes"]
@@ -1310,13 +1311,23 @@ def test_audio_engines_endpoint_lists_profiles_and_requires_auth(monkeypatch, tm
     assert by_id["f5-tts"]["installed"] is False
     assert by_id["chatterbox"]["label"] == "Chatterbox Multilingual"
     assert by_id["chatterbox"]["image"] == audio.CHATTERBOX_IMAGE
-    assert by_id["fish-openaudio"]["label"] == "Fish Audio / OpenAudio"
-    assert "24 GB" in by_id["fish-openaudio"]["notes"]
     assert by_id["cosyvoice"]["label"] == "CosyVoice 3"
     assert by_id["fish-s2"]["label"] == "Fish S2-Pro (GGUF)"
     assert by_id["fish-s2"]["image"] == audio.FISH_S2_IMAGE
     assert "s2.cpp" in by_id["fish-s2"]["notes"]
-    for eid in ("chatterbox", "fish-openaudio", "cosyvoice", "fish-s2"):
+    assert by_id["seed-vc"]["label"] == "Seed-VC (Live)"
+    assert by_id["seed-vc"]["image"] == audio.SEED_VC_IMAGE
+    assert by_id["seed-vc"]["capabilities"] == ["live_vc"]
+    assert by_id["seed-vc"]["modes"] == ["live_vc"]
+    assert by_id["seed-vc"]["device"] == "gpu"
+    assert by_id["seed-vc"]["installed"] is False
+    assert by_id["rvc-v2"]["label"] == "RVC v2 (Trained)"
+    assert by_id["rvc-v2"]["image"] == audio.RVC_IMAGE
+    assert by_id["rvc-v2"]["capabilities"] == ["live_vc"]
+    assert by_id["rvc-v2"]["modes"] == ["live_vc"]
+    assert by_id["rvc-v2"]["device"] == "gpu"
+    assert by_id["rvc-v2"]["installed"] is False
+    for eid in ("chatterbox", "cosyvoice", "fish-s2"):
         assert by_id[eid]["capabilities"] == ["voice_clone"]
         assert by_id[eid]["device"] == "gpu"
         assert by_id[eid]["installed"] is False
@@ -1542,18 +1553,18 @@ def test_cosyvoice_forwards_instruct_only_when_present(monkeypatch, tmp_path):
     assert main.active_alias == "audio:cosyvoice"
 
 
-def test_fish_openaudio_routes_to_gpu(monkeypatch, tmp_path):
-    client, seen, fake_post = _new_engine_setup(monkeypatch, tmp_path, install_dirs=("fish-tts",))
+def test_fish_s2_routes_to_gpu(monkeypatch, tmp_path):
+    client, seen, fake_post = _new_engine_setup(monkeypatch, tmp_path, install_dirs=("fish-s2",))
     with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
         r = client.post(
             "/v1/audio/speech",
-            json={"model": "fish-openaudio", "voice": "ne-v", "input": "hola"},
+            json={"model": "fish-s2", "voice": "ne-v", "input": "hola"},
         )
     assert r.status_code == 200, r.text
-    assert r.headers["x-audio-model"] == "fish-openaudio"
-    assert main.active_alias == "audio:fish-openaudio"
+    assert r.headers["x-audio-model"] == "fish-s2"
+    assert main.active_alias == "audio:fish-s2"
     assert seen[-1][1]["ref_text"] == "hola mundo"
-    assert audio._image_for_model("fish-openaudio") == audio.FISH_TTS_IMAGE
+    assert audio._image_for_model("fish-s2") == audio.FISH_S2_IMAGE
     assert audio._image_for_model("chatterbox") == audio.CHATTERBOX_IMAGE
     assert audio._image_for_model("cosyvoice") == audio.COSYVOICE_IMAGE
     assert audio._image_for_model("qwen-tts") == audio.QWEN_TTS_IMAGE
@@ -1595,7 +1606,6 @@ def test_engines_reports_new_engine_installed_when_dir_has_file(monkeypatch, tmp
     by_id = {e["id"]: e for e in client.get("/v1/audio/engines").json()["engines"]}
     assert by_id["chatterbox"]["installed"] is True
     assert by_id["cosyvoice"]["installed"] is False
-    assert by_id["fish-openaudio"]["installed"] is False
 
 
 def test_zonos3_routes_to_gpu_with_voice_payload(monkeypatch, tmp_path):
@@ -2329,3 +2339,1052 @@ def test_auto_tune_picks_highest_score_and_persists_profile(monkeypatch, tmp_pat
     assert v["best_profile"]["model"] == "f5-tts"
     assert v["best_profile"]["params"] == audio.AUTO_TUNE_CANDIDATES["f5-tts"][1]
     assert v["best_profile"]["passed"] is False
+
+
+def test_seed_vc_device_image_and_installed(monkeypatch, tmp_path):
+    assert audio._resolve_device("seed-vc", "auto") == "gpu"
+    assert audio._resolve_device("seed-vc", "gpu") == "gpu"
+    with pytest.raises(audio.HTTPException) as exc:
+        audio._resolve_device("seed-vc", "cpu")
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "seed-vc runs on GPU only; use device 'auto' or 'gpu'"
+    assert audio._image_for_model("seed-vc") == audio.SEED_VC_IMAGE
+    assert audio._engine_installed("seed-vc") is False
+
+    seed_dir = tmp_path / "models" / "seed-vc"
+    seed_dir.mkdir(parents=True)
+    (seed_dir / "DiT_seed_v2.pth").write_bytes(b"weights")
+    assert audio._engine_installed("seed-vc") is True
+
+
+def test_live_ws_rejects_missing_or_invalid_voice_and_engine(monkeypatch, tmp_path):
+    podman_calls: list[tuple[str, ...]] = []
+
+    async def fake_podman(*args, timeout=None):
+        podman_calls.append(args)
+        return 0, "", ""
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    with client.websocket_connect("/v1/audio/live") as ws:
+        ws.send_text(json.dumps({"engine": "seed-vc"}))
+        err = json.loads(ws.receive_text())
+        assert err["type"] == "error"
+        assert "voice_id" in err["detail"]
+
+    with client.websocket_connect("/v1/audio/live") as ws:
+        ws.send_text(json.dumps({"engine": "seed-vc", "voice_id": "nonexistent-v"}))
+        err = json.loads(ws.receive_text())
+        assert err["type"] == "error"
+        assert "nonexistent-v" in err["detail"]
+
+    with client.websocket_connect("/v1/audio/live") as ws:
+        ws.send_text(json.dumps({"engine": "f5-tts", "voice_id": "any"}))
+        err = json.loads(ws.receive_text())
+        assert err["type"] == "error"
+        assert "Unsupported live_vc engine" in err["detail"]
+
+    assert podman_calls == []
+
+
+def test_live_ws_swaps_gpu_and_relays_seed_vc(monkeypatch, tmp_path):
+    voice_dir = tmp_path / "voices" / "live-v1"
+    voice_dir.mkdir(parents=True)
+    ref_wav = _make_wav_bytes()
+    (voice_dir / "ref.wav").write_bytes(ref_wav)
+
+    podman_calls: list[tuple[str, ...]] = []
+
+    async def fake_podman(*args, timeout=None):
+        podman_calls.append(args)
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        if args[:2] == ("inspect", "--format"):
+            return 0, "true\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(main, "active_alias", "some-llm")
+
+    class _FakeUpstreamWS:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.sent: list[Any] = []
+            self._incoming: asyncio.Queue[Any] = asyncio.Queue()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def send(self, data: Any) -> None:
+            self.sent.append(data)
+            if isinstance(data, bytes):
+                await self._incoming.put(b"\x01\x02\x03\x04")
+                await self._incoming.put(
+                    json.dumps({"type": "metrics", "latency_ms": 42.5, "rtf": 0.17, "samples": 2})
+                )
+            elif isinstance(data, str):
+                parsed = json.loads(data)
+                if parsed.get("type") == "flush":
+                    await self._incoming.put(json.dumps({"type": "flushed"}))
+                    await self._incoming.put(None)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            item = await self._incoming.get()
+            if item is None:
+                raise StopAsyncIteration
+            return item
+
+    created_upstream: list[_FakeUpstreamWS] = []
+
+    def fake_ws_connect(url: str, **kwargs):
+        ws = _FakeUpstreamWS(url)
+        created_upstream.append(ws)
+        return ws
+
+    monkeypatch.setattr(audio.websockets, "connect", fake_ws_connect)
+
+    async def fake_post(url, kwargs):
+        raise AssertionError(f"Unexpected POST: {url}")
+
+    client = TestClient(main.app, raise_server_exceptions=True)
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        with client.websocket_connect("/v1/audio/live") as ws:
+            ws.send_text(
+                json.dumps(
+                    {
+                        "voice_id": "live-v1",
+                        "engine": "seed-vc",
+                        "f0_condition": True,
+                        "pitch_shift": 2.0,
+                        "diffusion_steps": 12,
+                        "inference_cfg_rate": 0.65,
+                        "sample_rate": 16000,
+                    }
+                )
+            )
+            pcm_in = b"\x10\x00\x20\x00"
+            ws.send_bytes(pcm_in)
+            assert ws.receive_bytes() == b"\x01\x02\x03\x04"
+            metrics = json.loads(ws.receive_text())
+            assert metrics == {"type": "metrics", "latency_ms": 42.5, "rtf": 0.17, "samples": 2}
+            ws.send_text(json.dumps({"type": "flush"}))
+            flushed = json.loads(ws.receive_text())
+            assert flushed == {"type": "flushed"}
+
+    assert main.active_alias == "audio:seed-vc"
+    assert main._inflight == 0
+    assert main._engine_idle_since is not None
+    assert audio._gpu_audio_container_active is True
+
+    gpu_runs = [c for c in podman_calls if c and c[0] == "run" and audio.AUDIO_GPU_CONTAINER in c]
+    assert len(gpu_runs) == 1
+    run_cmd = gpu_runs[0]
+    assert "nvidia.com/gpu=all" in run_cmd
+    assert audio.SEED_VC_IMAGE in run_cmd
+    assert any(":/models:ro,z" in arg for arg in run_cmd)
+
+    assert len(created_upstream) == 1
+    upstream = created_upstream[0]
+    assert upstream.url == f"ws://{audio.AUDIO_GPU_CONTAINER}:{audio.AUDIO_PORT}/ws/live"
+    handshake = json.loads(upstream.sent[0])
+    assert handshake["ref_audio_b64"] == base64.b64encode(ref_wav).decode("ascii")
+    assert handshake["f0_condition"] is True
+    assert handshake["pitch_shift"] == 2.0
+    assert handshake["diffusion_steps"] == 12
+    assert handshake["inference_cfg_rate"] == 0.65
+    assert handshake["sample_rate"] == 16000
+    assert upstream.sent[1] == b"\x10\x00\x20\x00"
+    assert json.loads(upstream.sent[2]) == {"type": "flush"}
+
+
+def test_voice_rvc_ready_flag(monkeypatch, tmp_path):
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    r = client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "rvc-flag-v1", "wav_b64": wav_b64, "ref_text": "hola"},
+    )
+    assert r.status_code == 201
+    assert r.json()["rvc_ready"] is False
+
+    listed = client.get("/v1/audio/voices").json()["voices"]
+    assert listed[0]["rvc_ready"] is False
+
+    rvc_dir = tmp_path / "voices" / "rvc-flag-v1" / "rvc"
+    rvc_dir.mkdir(parents=True)
+    (rvc_dir / "model.pth").write_bytes(b"pth")
+
+    listed_after = client.get("/v1/audio/voices").json()["voices"]
+    assert listed_after[0]["rvc_ready"] is True
+
+
+def test_live_ws_rvc_v2_requires_trained_model_and_relays(monkeypatch, tmp_path):
+    voice_dir = tmp_path / "voices" / "rvc-v1"
+    voice_dir.mkdir(parents=True)
+    (voice_dir / "ref.wav").write_bytes(_make_wav_bytes())
+
+    podman_calls: list[tuple[str, ...]] = []
+
+    async def fake_podman(*args, timeout=None):
+        podman_calls.append(args)
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        if args[:2] == ("inspect", "--format"):
+            return 0, "true\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    client = TestClient(main.app, raise_server_exceptions=True)
+
+    # Untrained voice -> error frame, no podman calls
+    with client.websocket_connect("/v1/audio/live") as ws:
+        ws.send_text(json.dumps({"engine": "rvc-v2", "voice_id": "rvc-v1"}))
+        err = json.loads(ws.receive_text())
+        assert err["type"] == "error"
+        assert "not been trained" in err["detail"]
+    assert podman_calls == []
+
+    # Train artifacts present -> relays to RVC_IMAGE with /voices mount
+    rvc_dir = voice_dir / "rvc"
+    rvc_dir.mkdir()
+    (rvc_dir / "model.pth").write_bytes(b"pth")
+    (rvc_dir / "added.index").write_bytes(b"idx")
+
+    class _FakeUpstreamWS:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.sent: list[Any] = []
+            self._incoming: asyncio.Queue[Any] = asyncio.Queue()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def send(self, data: Any) -> None:
+            self.sent.append(data)
+            if isinstance(data, bytes):
+                await self._incoming.put(b"\x05\x06\x07\x08")
+                await self._incoming.put(
+                    json.dumps({"type": "metrics", "latency_ms": 18.2, "rtf": 0.15, "samples": 2})
+                )
+            elif isinstance(data, str) and json.loads(data).get("type") == "flush":
+                await self._incoming.put(json.dumps({"type": "flushed"}))
+                await self._incoming.put(None)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            item = await self._incoming.get()
+            if item is None:
+                raise StopAsyncIteration
+            return item
+
+    created_upstream: list[_FakeUpstreamWS] = []
+    monkeypatch.setattr(audio.websockets, "connect", lambda url, **kw: created_upstream.append(_FakeUpstreamWS(url)) or created_upstream[-1])
+
+    async def fake_post(url, kwargs):
+        raise AssertionError(f"Unexpected POST: {url}")
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        with client.websocket_connect("/v1/audio/live") as ws:
+            ws.send_text(
+                json.dumps(
+                    {
+                        "engine": "rvc-v2",
+                        "voice_id": "rvc-v1",
+                        "pitch_shift": -2.0,
+                        "index_rate": 0.65,
+                        "protect": 0.33,
+                        "f0_method": "fcpe",
+                        "sample_rate": 16000,
+                    }
+                )
+            )
+            ws.send_bytes(b"\x10\x00\x20\x00")
+            assert ws.receive_bytes() == b"\x05\x06\x07\x08"
+            metrics = json.loads(ws.receive_text())
+            assert metrics["latency_ms"] == 18.2
+            ws.send_text(json.dumps({"type": "flush"}))
+            assert json.loads(ws.receive_text()) == {"type": "flushed"}
+
+    assert main.active_alias == "audio:rvc-v2"
+    assert main._inflight == 0
+    gpu_runs = [c for c in podman_calls if c and c[0] == "run" and audio.AUDIO_GPU_CONTAINER in c]
+    assert len(gpu_runs) == 1
+    assert audio.RVC_IMAGE in gpu_runs[0]
+    assert any(a.endswith(":/voices:rw,z") for a in gpu_runs[0])
+    handshake = json.loads(created_upstream[0].sent[0])
+    assert handshake["model_path"] == "/voices/rvc-v1/rvc/model.pth"
+    assert handshake["index_path"] == "/voices/rvc-v1/rvc/added.index"
+    assert handshake["protect"] == 0.33
+    assert handshake["index_rate"] == 0.65
+    assert handshake["f0_method"] == "fcpe"
+
+
+def test_rvc_train_endpoints_lifecycle_and_cancel(monkeypatch, tmp_path):
+    voice_dir = tmp_path / "voices" / "train-v1"
+    voice_dir.mkdir(parents=True)
+    (voice_dir / "ref.wav").write_bytes(_make_wav_bytes())
+
+    podman_calls: list[tuple[str, ...]] = []
+
+    async def fake_podman(*args, timeout=None):
+        podman_calls.append(args)
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        if args[:2] == ("inspect", "--format"):
+            return 0, "true\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+
+    state = {"status": "running", "stage": "training", "epoch": 10, "total_epochs": 50}
+    posted_payloads: list[dict] = []
+
+    async def fake_post(url, kwargs):
+        posted_payloads.append(kwargs["json"])
+        return httpx.Response(
+            202,
+            json={
+                "job_id": "job-123",
+                "voice_id": "train-v1",
+                "status": "queued",
+                "stage": "queued",
+                "epoch": 0,
+                "total_epochs": 50,
+                "loss": None,
+                "eta_seconds": None,
+                "progress_pct": 0.0,
+                "model_path": None,
+                "index_path": None,
+                "error": None,
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    async def fake_get(url, kwargs):
+        return httpx.Response(
+            200,
+            json={
+                "job_id": "job-123",
+                "voice_id": "train-v1",
+                "status": state["status"],
+                "stage": state["stage"],
+                "epoch": state["epoch"],
+                "total_epochs": state["total_epochs"],
+                "loss": 0.05,
+                "eta_seconds": 0.0 if state["status"] == "completed" else 12.0,
+                "progress_pct": 100.0 if state["status"] == "completed" else 20.0,
+                "model_path": "/voices/train-v1/rvc/model.pth" if state["status"] == "completed" else None,
+                "index_path": "/voices/train-v1/rvc/added.index" if state["status"] == "completed" else None,
+                "error": None,
+            },
+            request=httpx.Request("GET", url),
+        )
+
+    async def fake_delete(url, kwargs):
+        state["status"] = "cancelled"
+        state["stage"] = "cancelled"
+        return httpx.Response(
+            200,
+            json={"job_id": "job-123", "voice_id": "train-v1", "status": "cancelled", "stage": "cancelled"},
+            request=httpx.Request("DELETE", url),
+        )
+
+    class _MockAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, **kwargs):
+            return await fake_post(url, kwargs)
+
+        async def get(self, url, **kwargs):
+            return await fake_get(url, kwargs)
+
+        async def delete(self, url, **kwargs):
+            return await fake_delete(url, kwargs)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    assert client.post("/v1/audio/train", json={"voice_id": "train-v1", "engine": "f5-tts"}).status_code == 400
+    assert client.post("/v1/audio/train", json={"voice_id": "missing-v"}).status_code == 404
+    assert client.get("/v1/audio/train/unknown").status_code == 404
+
+    with patch.object(audio.httpx, "AsyncClient", _MockAsyncClient):
+        r = client.post(
+            "/v1/audio/train",
+            json={"voice_id": "train-v1", "engine": "rvc-v2", "epochs": 50, "batch_size": 4},
+        )
+        assert r.status_code == 202
+        assert r.json()["job_id"] == "job-123"
+        assert main.active_alias == "audio:rvc-train"
+        assert main._inflight == 1
+        assert posted_payloads[0]["input_wavs"] == ["/voices/train-v1/ref.wav"]
+        assert posted_payloads[0]["output_dir"] == "/voices/train-v1/rvc"
+
+        g1 = client.get("/v1/audio/train/job-123")
+        assert g1.status_code == 200
+        assert g1.json()["status"] == "running"
+        assert main._inflight == 1
+
+        state["status"] = "completed"
+        state["stage"] = "completed"
+        state["epoch"] = 50
+        g2 = client.get("/v1/audio/train/job-123")
+        assert g2.status_code == 200
+        assert g2.json()["status"] == "completed"
+        assert g2.json()["model_path"] == str(voice_dir / "rvc" / "model.pth")
+        assert g2.json()["index_path"] == str(voice_dir / "rvc" / "added.index")
+        assert main._inflight == 0
+
+        # Test DELETE cancellation releases GPU as well
+        r2 = client.post("/v1/audio/train", json={"voice_id": "train-v1", "engine": "rvc-v2"})
+        assert r2.status_code == 202
+        assert main._inflight == 1
+        d1 = client.delete("/v1/audio/train/job-123")
+        assert d1.status_code == 200
+        assert d1.json()["status"] == "cancelled"
+        assert main._inflight == 0
+
+
+def test_voice_lora_ready_flags(monkeypatch, tmp_path):
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    r = client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "lora-flag-v1", "wav_b64": wav_b64, "ref_text": "hola"},
+    )
+    assert r.status_code == 201
+    assert r.json()["cosyvoice_lora_ready"] is False
+    assert r.json()["f5_lora_ready"] is False
+
+    cosy_dir = tmp_path / "voices" / "lora-flag-v1" / "cosyvoice"
+    cosy_dir.mkdir(parents=True)
+    (cosy_dir / "adapter.pt").write_bytes(b"pt")
+
+    f5_dir = tmp_path / "voices" / "lora-flag-v1" / "f5-tts"
+    f5_dir.mkdir(parents=True)
+    (f5_dir / "adapter.pt").write_bytes(b"pt")
+
+    listed = client.get("/v1/audio/voices").json()["voices"]
+    assert listed[0]["cosyvoice_lora_ready"] is True
+    assert listed[0]["f5_lora_ready"] is True
+
+
+def test_tts_lora_train_requires_ref_text_and_routes_jobs(monkeypatch, tmp_path):
+    v_no_text = tmp_path / "voices" / "no-text-v"
+    v_no_text.mkdir(parents=True)
+    (v_no_text / "ref.wav").write_bytes(_make_wav_bytes())
+    (v_no_text / "meta.json").write_text(json.dumps({"voice_id": "no-text-v", "ref_text": ""}), encoding="utf-8")
+
+    v_ok = tmp_path / "voices" / "lora-ok-v"
+    v_ok.mkdir(parents=True)
+    (v_ok / "ref.wav").write_bytes(_make_wav_bytes())
+    (v_ok / "meta.json").write_text(
+        json.dumps({"voice_id": "lora-ok-v", "ref_text": "texto de prueba"}),
+        encoding="utf-8",
+    )
+
+    podman_calls: list[tuple[str, ...]] = []
+
+    async def fake_podman(*args, timeout=None):
+        podman_calls.append(args)
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        if args[:2] == ("inspect", "--format"):
+            return 0, "true\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+
+    posted: list[tuple[str, dict]] = []
+    job_counter = {"n": 0}
+    job_states: dict[str, dict] = {}
+
+    class _MockAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, **kwargs):
+            job_counter["n"] += 1
+            jid = f"lora-job-{job_counter['n']}"
+            payload = kwargs["json"]
+            posted.append((url, payload))
+            job_states[jid] = {
+                "job_id": jid,
+                "voice_id": payload["voice_id"],
+                "status": "running",
+                "stage": "training",
+                "epoch": 1,
+                "total_epochs": payload["epochs"],
+                "loss": 0.05,
+                "eta_seconds": 1.0,
+                "progress_pct": 50.0,
+                "adapter_path": None,
+                "error": None,
+            }
+            return httpx.Response(202, json=job_states[jid], request=httpx.Request("POST", url))
+
+        async def get(self, url, **kwargs):
+            if url.endswith("/health"):
+                return httpx.Response(200, json={"status": "ok"}, request=httpx.Request("GET", url))
+            jid = url.rsplit("/", 1)[-1]
+            return httpx.Response(200, json=job_states[jid], request=httpx.Request("GET", url))
+
+        async def delete(self, url, **kwargs):
+            jid = url.rsplit("/", 1)[-1]
+            job_states[jid]["status"] = "cancelled"
+            job_states[jid]["stage"] = "cancelled"
+            return httpx.Response(200, json=job_states[jid], request=httpx.Request("DELETE", url))
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    # Missing ref_text -> 400
+    assert client.post(
+        "/v1/audio/train",
+        json={"voice_ids": ["no-text-v"], "engine": "cosyvoice-lora"},
+    ).status_code == 400
+    assert client.post(
+        "/v1/audio/train",
+        json={"voice_ids": ["no-text-v"], "engine": "f5-lora"},
+    ).status_code == 400
+
+    with patch.object(audio.httpx, "AsyncClient", _MockAsyncClient):
+        # CosyVoice LoRA
+        r_cosy = client.post(
+            "/v1/audio/train",
+            json={
+                "voice_ids": ["lora-ok-v"],
+                "engine": "cosyvoice-lora",
+                "epochs": 12,
+                "learning_rate": 2e-4,
+            },
+        )
+        assert r_cosy.status_code == 202
+        jid1 = r_cosy.json()["job_id"]
+        assert main.active_alias == "audio:cosyvoice"
+        assert main._inflight == 1
+        assert posted[-1][1]["samples"] == [
+            {"wav_path": "/voices/lora-ok-v/ref.wav", "ref_text": "texto de prueba"}
+        ]
+        assert posted[-1][1]["output_dir"] == "/voices/lora-ok-v/cosyvoice"
+        assert posted[-1][1]["learning_rate"] == 2e-4
+
+        job_states[jid1]["status"] = "completed"
+        job_states[jid1]["stage"] = "completed"
+        job_states[jid1]["adapter_path"] = "/voices/lora-ok-v/cosyvoice/adapter.pt"
+        g_cosy = client.get(f"/v1/audio/train/{jid1}")
+        assert g_cosy.status_code == 200
+        assert g_cosy.json()["adapter_path"] == str(v_ok / "cosyvoice" / "adapter.pt")
+        assert main._inflight == 0
+
+        # F5-TTS LoRA + cancel
+        r_f5 = client.post(
+            "/v1/audio/train",
+            json={"voice_ids": ["lora-ok-v"], "engine": "f5-lora", "epochs": 8},
+        )
+        assert r_f5.status_code == 202
+        jid2 = r_f5.json()["job_id"]
+        assert main.active_alias == "audio:f5-tts"
+        assert main._inflight == 1
+        assert posted[-1][1]["output_dir"] == "/voices/lora-ok-v/f5-tts"
+
+        d_f5 = client.delete(f"/v1/audio/train/{jid2}")
+        assert d_f5.status_code == 200
+        assert d_f5.json()["status"] == "cancelled"
+        assert main._inflight == 0
+
+    gpu_runs = [c for c in podman_calls if c and c[0] == "run" and audio.AUDIO_GPU_CONTAINER in c]
+    assert any(audio.COSYVOICE_IMAGE in c for c in gpu_runs)
+    assert any(audio.F5_TTS_IMAGE in c for c in gpu_runs)
+
+
+def test_speech_forwards_adapter_path_for_cosyvoice_and_f5(monkeypatch, tmp_path):
+    client, seen, fake_post = _new_engine_setup(
+        monkeypatch, tmp_path, install_dirs=("cosyvoice",)
+    )
+    f5_dir = tmp_path / "models" / "f5-spanish"
+    f5_dir.mkdir(parents=True, exist_ok=True)
+    f5_entry = audio._f5_catalog_by_dir("f5-spanish")
+    (f5_dir / f5_entry["ckpt"]).write_bytes(b"ckpt")
+    (f5_dir / f5_entry["vocab"]).write_text("a\n", encoding="utf-8")
+
+    voices_root = tmp_path / "voices"
+    vdir = voices_root / "ne-v"
+
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        # Without adapter -> adapter_path omitted
+        r_no = client.post(
+            "/v1/audio/speech",
+            json={"model": "cosyvoice", "voice": "ne-v", "input": "hola"},
+        )
+        assert r_no.status_code == 200
+        assert "adapter_path" not in seen[-1][1]
+
+        # Create cosyvoice and f5-tts adapters
+        (vdir / "cosyvoice").mkdir(parents=True, exist_ok=True)
+        (vdir / "cosyvoice" / "adapter.pt").write_bytes(b"cosy-pt")
+        (vdir / "f5-tts").mkdir(parents=True, exist_ok=True)
+        (vdir / "f5-tts" / "adapter.pt").write_bytes(b"f5-pt")
+
+        r_cosy = client.post(
+            "/v1/audio/speech",
+            json={"model": "cosyvoice", "voice": "ne-v", "input": "hola"},
+        )
+        assert r_cosy.status_code == 200
+        assert seen[-1][1]["adapter_path"] == "/voices/ne-v/cosyvoice/adapter.pt"
+
+        r_f5 = client.post(
+            "/v1/audio/speech",
+            json={"model": "f5-tts", "language": "es", "voice": "ne-v", "input": "hola"},
+        )
+        assert r_f5.status_code == 200
+        assert seen[-1][1]["adapter_path"] == "/voices/ne-v/f5-tts/adapter.pt"
+
+
+def test_voice_qwen_sft_ready_flag(monkeypatch, tmp_path):
+    client = TestClient(main.app, raise_server_exceptions=False)
+    wav_b64 = base64.b64encode(_make_wav_bytes()).decode("ascii")
+    r = client.post(
+        "/v1/audio/voices",
+        json={"voice_id": "qwen-flag-v1", "wav_b64": wav_b64, "ref_text": "hola"},
+    )
+    assert r.status_code == 201
+    assert r.json()["qwen_sft_ready"] is False
+
+    qwen_dir = tmp_path / "voices" / "qwen-flag-v1" / "qwen-tts"
+    qwen_dir.mkdir(parents=True)
+    (qwen_dir / "model.gguf").write_bytes(b"GGUF")
+
+    listed = client.get("/v1/audio/voices").json()["voices"]
+    assert listed[0]["qwen_sft_ready"] is True
+
+
+def test_qwen_sft_train_validation_routing_and_cancel(monkeypatch, tmp_path):
+    v_no_text = tmp_path / "voices" / "qwen-no-text"
+    v_no_text.mkdir(parents=True)
+    (v_no_text / "ref.wav").write_bytes(_make_wav_bytes())
+    (v_no_text / "meta.json").write_text(
+        json.dumps({"voice_id": "qwen-no-text", "ref_text": ""}),
+        encoding="utf-8",
+    )
+
+    v_ok = tmp_path / "voices" / "qwen-ok"
+    v_ok.mkdir(parents=True)
+    (v_ok / "ref.wav").write_bytes(_make_wav_bytes())
+    (v_ok / "meta.json").write_text(
+        json.dumps({"voice_id": "qwen-ok", "ref_text": "hola qwen sft"}),
+        encoding="utf-8",
+    )
+
+    podman_calls: list[tuple[str, ...]] = []
+
+    async def fake_podman(*args, timeout=None):
+        podman_calls.append(args)
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        if args[:2] == ("inspect", "--format"):
+            return 0, "true\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+
+    posted: list[tuple[str, dict]] = []
+    job_counter = {"n": 0}
+    job_states: dict[str, dict] = {}
+
+    class _MockAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, **kwargs):
+            job_counter["n"] += 1
+            jid = f"qwen-sft-job-{job_counter['n']}"
+            payload = kwargs["json"]
+            posted.append((url, payload))
+            job_states[jid] = {
+                "job_id": jid,
+                "voice_id": payload["voice_id"],
+                "status": "running",
+                "stage": "training",
+                "epoch": 1,
+                "total_epochs": payload["epochs"],
+                "loss": 0.04,
+                "eta_seconds": 2.0,
+                "progress_pct": 50.0,
+                "adapter_path": None,
+                "gguf_path": None,
+                "error": None,
+            }
+            return httpx.Response(202, json=job_states[jid], request=httpx.Request("POST", url))
+
+        async def get(self, url, **kwargs):
+            if url.endswith("/health"):
+                return httpx.Response(200, json={"status": "ok"}, request=httpx.Request("GET", url))
+            jid = url.rsplit("/", 1)[-1]
+            return httpx.Response(200, json=job_states[jid], request=httpx.Request("GET", url))
+
+        async def delete(self, url, **kwargs):
+            jid = url.rsplit("/", 1)[-1]
+            job_states[jid]["status"] = "cancelled"
+            job_states[jid]["stage"] = "cancelled"
+            return httpx.Response(200, json=job_states[jid], request=httpx.Request("DELETE", url))
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    assert (
+        client.post(
+            "/v1/audio/train",
+            json={"voice_ids": ["qwen-no-text"], "engine": "qwen-sft"},
+        ).status_code
+        == 400
+    )
+
+    with patch.object(audio.httpx, "AsyncClient", _MockAsyncClient):
+        r_start = client.post(
+            "/v1/audio/train",
+            json={
+                "voice_ids": ["qwen-ok"],
+                "engine": "qwen-sft",
+                "epochs": 6,
+                "learning_rate": 1e-4,
+            },
+        )
+        assert r_start.status_code == 202
+        jid1 = r_start.json()["job_id"]
+        assert main.active_alias == "audio:qwen-tts"
+        assert main._inflight == 1
+        assert posted[-1][1]["samples"] == [
+            {"wav_path": "/voices/qwen-ok/ref.wav", "ref_text": "hola qwen sft"}
+        ]
+        assert posted[-1][1]["output_dir"] == "/voices/qwen-ok/qwen-tts"
+
+        job_states[jid1]["status"] = "completed"
+        job_states[jid1]["stage"] = "completed"
+        job_states[jid1]["adapter_path"] = "/voices/qwen-ok/qwen-tts/adapter.pt"
+        job_states[jid1]["gguf_path"] = "/voices/qwen-ok/qwen-tts/model.gguf"
+
+        g_res = client.get(f"/v1/audio/train/{jid1}")
+        assert g_res.status_code == 200
+        assert g_res.json()["adapter_path"] == str(v_ok / "qwen-tts" / "adapter.pt")
+        assert g_res.json()["gguf_path"] == str(v_ok / "qwen-tts" / "model.gguf")
+        assert main._inflight == 0
+
+        r_cancel_start = client.post(
+            "/v1/audio/train",
+            json={"voice_ids": ["qwen-ok"], "engine": "qwen-sft", "epochs": 10},
+        )
+        assert r_cancel_start.status_code == 202
+        jid2 = r_cancel_start.json()["job_id"]
+        assert main._inflight == 1
+
+        d_res = client.delete(f"/v1/audio/train/{jid2}")
+        assert d_res.status_code == 200
+        assert d_res.json()["status"] == "cancelled"
+        assert main._inflight == 0
+
+    gpu_runs = [c for c in podman_calls if c and c[0] == "run" and audio.AUDIO_GPU_CONTAINER in c]
+    assert any(audio.QWEN_TTS_GPU_IMAGE in c for c in gpu_runs)
+    assert any(f"{tmp_path / 'voices'}:/voices:rw,z" in c for c in gpu_runs)
+
+
+def test_speech_forwards_adapter_and_gguf_for_qwen_tts(monkeypatch, tmp_path):
+    qwen_dir = tmp_path / "models" / "qwen-tts"
+    qwen_dir.mkdir(parents=True, exist_ok=True)
+    (qwen_dir / audio.QWEN_MODEL_CATALOG["1.7b-base-q4"]["filename"]).write_bytes(b"qwen")
+    (qwen_dir / audio.QWEN_TTS_TOKENIZER).write_bytes(b"tok")
+
+    voices_root = tmp_path / "voices"
+    vdir = voices_root / "qwen-sft-v"
+    vdir.mkdir(parents=True, exist_ok=True)
+    (vdir / "ref.wav").write_bytes(_make_wav_bytes())
+    (vdir / "meta.json").write_text(
+        json.dumps({"voice_id": "qwen-sft-v", "ref_text": "hola"}),
+        encoding="utf-8",
+    )
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        if args[:2] == ("inspect", "--format"):
+            return 0, "true\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+
+    seen: list[tuple[str, dict]] = []
+
+    async def fake_post(url, kwargs):
+        seen.append((url, kwargs.get("json") or {}))
+        if url.endswith("/v1/audio/voices"):
+            return httpx.Response(200, json={"status": "ok"}, request=httpx.Request("POST", url))
+        return httpx.Response(
+            200,
+            content=_make_wav_bytes(),
+            headers={"content-type": "audio/wav"},
+            request=httpx.Request("POST", url),
+        )
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    with patch.object(audio.httpx, "AsyncClient", _mock_async_client(fake_post)):
+        r_no = client.post(
+            "/v1/audio/speech",
+            json={"model": "qwen-tts", "voice": "qwen-sft-v", "input": "hola"},
+        )
+        assert r_no.status_code == 200
+        speech_calls = [s for s in seen if s[0].endswith("/v1/audio/speech")]
+        assert "adapter_path" not in speech_calls[-1][1]
+        assert "gguf_path" not in speech_calls[-1][1]
+
+        (vdir / "qwen-tts").mkdir(parents=True, exist_ok=True)
+        (vdir / "qwen-tts" / "adapter.pt").write_bytes(b"pt")
+        (vdir / "qwen-tts" / "model.gguf").write_bytes(b"GGUF")
+
+        r_yes = client.post(
+            "/v1/audio/speech",
+            json={"model": "qwen-tts", "voice": "qwen-sft-v", "input": "hola"},
+        )
+        assert r_yes.status_code == 200
+        speech_calls = [s for s in seen if s[0].endswith("/v1/audio/speech")]
+        assert speech_calls[-1][1]["adapter_path"] == "/voices/qwen-sft-v/qwen-tts/adapter.pt"
+        assert speech_calls[-1][1]["gguf_path"] == "/voices/qwen-sft-v/qwen-tts/model.gguf"
+
+
+def test_train_watcher_releases_gpu_on_completion_and_http_error(monkeypatch, tmp_path):
+    import time
+
+    voice_dir = tmp_path / "voices" / "watch-v1"
+    voice_dir.mkdir(parents=True)
+    (voice_dir / "ref.wav").write_bytes(_make_wav_bytes())
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        if args[:2] == ("inspect", "--format"):
+            return 0, "true\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+    monkeypatch.setattr(audio, "TRAIN_WATCH_POLL_S", 0.01)
+
+    poll_count = {"n": 0}
+    mode = {"kind": "complete"}
+
+    async def fake_post(url, kwargs):
+        return httpx.Response(
+            202,
+            json={"job_id": f"watch-{mode['kind']}", "voice_id": "watch-v1", "status": "queued"},
+            request=httpx.Request("POST", url),
+        )
+
+    async def fake_get(url, kwargs):
+        poll_count["n"] += 1
+        if mode["kind"] == "crash":
+            raise httpx.ConnectError("container died", request=httpx.Request("GET", url))
+        status = "completed" if poll_count["n"] >= 2 else "running"
+        return httpx.Response(
+            200,
+            json={"job_id": "watch-complete", "voice_id": "watch-v1", "status": status},
+            request=httpx.Request("GET", url),
+        )
+
+    class _MockAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, **kwargs):
+            return await fake_post(url, kwargs)
+
+        async def get(self, url, **kwargs):
+            return await fake_get(url, kwargs)
+
+    with patch.object(audio.httpx, "AsyncClient", _MockAsyncClient):
+        with TestClient(main.app, raise_server_exceptions=False) as client:
+            r1 = client.post("/v1/audio/train", json={"voice_id": "watch-v1", "engine": "rvc-v2"})
+            assert r1.status_code == 202
+            # Wait for background watcher inside the TestClient portal to observe completion
+            for _ in range(50):
+                if main._inflight == 0:
+                    break
+                time.sleep(0.02)
+            assert main._inflight == 0
+
+            # Subsequent GET on already-released job must not underflow/double-release
+            g = client.get("/v1/audio/train/watch-complete")
+            assert g.status_code == 200
+            assert main._inflight == 0
+
+            # Container crash (HTTPError) during watcher polling also releases GPU
+            mode["kind"] = "crash"
+            r2 = client.post("/v1/audio/train", json={"voice_id": "watch-v1", "engine": "rvc-v2"})
+            assert r2.status_code == 202
+            for _ in range(50):
+                if main._inflight == 0:
+                    break
+                time.sleep(0.02)
+            assert main._inflight == 0
+
+
+def test_train_rvc_collects_all_voice_ids_and_blocks_gpu_speech(monkeypatch, tmp_path):
+    for vid in ("multi-a", "multi-b"):
+        vdir = tmp_path / "voices" / vid
+        vdir.mkdir(parents=True)
+        (vdir / "ref.wav").write_bytes(_make_wav_bytes())
+        (vdir / "meta.json").write_text(json.dumps({"ref_text": "hola"}), encoding="utf-8")
+
+    cosy_dir = tmp_path / "models" / "cosyvoice"
+    cosy_dir.mkdir(parents=True, exist_ok=True)
+    (cosy_dir / "model.safetensors").write_bytes(b"weights")
+
+    async def fake_podman(*args, timeout=None):
+        if args[:2] == ("container", "exists"):
+            return 1, "", ""
+        if args[:2] == ("inspect", "--format"):
+            return 0, "true\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(main, "_podman_exec", fake_podman)
+
+    posted_payloads: list[dict] = []
+
+    async def fake_post(url, kwargs):
+        posted_payloads.append(kwargs.get("json") or {})
+        if url.endswith("/train"):
+            return httpx.Response(
+                202,
+                json={"job_id": "job-multi", "voice_id": "multi-a", "status": "queued"},
+                request=httpx.Request("POST", url),
+            )
+        return httpx.Response(
+            200,
+            content=_make_wav_bytes(),
+            headers={"content-type": "audio/wav"},
+            request=httpx.Request("POST", url),
+        )
+
+    async def fake_get(url, kwargs):
+        return httpx.Response(
+            200,
+            json={"job_id": "job-multi", "voice_id": "multi-a", "status": "running"},
+            request=httpx.Request("GET", url),
+        )
+
+    async def fake_delete(url, kwargs):
+        return httpx.Response(
+            200,
+            json={"job_id": "job-multi", "voice_id": "multi-a", "status": "cancelled"},
+            request=httpx.Request("DELETE", url),
+        )
+
+    class _MockAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, **kwargs):
+            return await fake_post(url, kwargs)
+
+        async def get(self, url, **kwargs):
+            return await fake_get(url, kwargs)
+
+        async def delete(self, url, **kwargs):
+            return await fake_delete(url, kwargs)
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+    with patch.object(audio.httpx, "AsyncClient", _MockAsyncClient):
+        r = client.post(
+            "/v1/audio/train",
+            json={"voice_ids": ["multi-a", "multi-b"], "engine": "rvc-v2"},
+        )
+        assert r.status_code == 202
+        assert posted_payloads[0]["input_wavs"] == [
+            "/voices/multi-a/ref.wav",
+            "/voices/multi-b/ref.wav",
+        ]
+
+        # Concurrent GPU /v1/audio/speech must be rejected while training is active
+        sp = client.post(
+            "/v1/audio/speech",
+            json={"model": "cosyvoice", "voice": "multi-a", "input": "hola", "device": "gpu"},
+        )
+        assert sp.status_code == 409
+
+        d = client.delete("/v1/audio/train/job-multi")
+        assert d.status_code == 200
+        assert main._inflight == 0
+
+        # Once training is cancelled/released, GPU speech proceeds normally
+        sp2 = client.post(
+            "/v1/audio/speech",
+            json={"model": "cosyvoice", "voice": "multi-a", "input": "hola", "device": "gpu"},
+        )
+        assert sp2.status_code == 200
+
+
+def test_live_ws_auth_and_disabled_close_cleanly_with_1008(monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    # Unauthorized WS connection receives JSON error frame and closes with 1008
+    monkeypatch.setattr(main, "_load_keys", lambda: {"secret-key"})
+    with client.websocket_connect("/v1/audio/live") as ws:
+        err = json.loads(ws.receive_text())
+        assert err["type"] == "error"
+        assert "api key" in err["detail"].lower()
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_text()
+        assert exc_info.value.code == 1008
+
+    # Disabled audio subsystem receives JSON error frame and closes with 1008
+    monkeypatch.setattr(main, "_load_keys", lambda: set())
+    monkeypatch.setenv("AUDIO_ENABLED", "off")
+    with client.websocket_connect("/v1/audio/live") as ws:
+        err = json.loads(ws.receive_text())
+        assert err["type"] == "error"
+        assert "disabled" in err["detail"].lower()
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_text()
+        assert exc_info.value.code == 1008
+
+
+
+

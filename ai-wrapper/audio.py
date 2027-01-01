@@ -29,7 +29,8 @@ import wave
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, Body, HTTPException, Request
+import websockets
+from fastapi import APIRouter, Body, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
@@ -196,18 +197,20 @@ AUDIO_MODELS = (
     "f5-ja",
     "f5-ru",
     "chatterbox",
-    "fish-openaudio",
     "cosyvoice",
     "zonos3",
     "fish-s2",
+    "seed-vc",
+    "rvc-v2",
 )
 # GPU-only voice-clone engines whose weights live under <models_root>/<dir>.
 ENGINE_MODEL_DIRS: dict[str, str] = {
     "chatterbox": "chatterbox",
-    "fish-openaudio": "fish-tts",
     "cosyvoice": "cosyvoice",
     "zonos3": "zonos3",
     "fish-s2": "fish-s2",
+    "seed-vc": "seed-vc",
+    "rvc-v2": "rvc",
 }
 _VOICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -246,10 +249,12 @@ FISH_TTS_IMAGE: str = os.getenv("FISH_TTS_IMAGE", "localhost/fish-tts:gpu")
 COSYVOICE_IMAGE: str = os.getenv("COSYVOICE_IMAGE", "localhost/cosyvoice:gpu")
 ZONOS3_IMAGE: str = os.getenv("ZONOS3_IMAGE", "localhost/zonos3:gpu")
 FISH_S2_IMAGE: str = os.getenv("FISH_S2_IMAGE", "localhost/fish-s2:gpu")
+SEED_VC_IMAGE: str = os.getenv("SEED_VC_IMAGE", "localhost/seed-vc:gpu")
+RVC_IMAGE: str = os.getenv("RVC_IMAGE", "localhost/rvc:gpu")
 
 # Declarative engine/capability registry (Local TTS Studio provider pattern).
 # Insertion order is the stable response order of GET /v1/audio/engines.
-# All engines are wired for synthesis; chatterbox/fish-openaudio/cosyvoice are GPU-only
+# All engines are wired for synthesis; chatterbox/cosyvoice/zonos3/fish-s2 are GPU-only
 # voice-clone adapters whose weights live under ENGINE_MODEL_DIRS.
 AUDIO_ENGINE_PROFILES: dict[str, dict[str, Any]] = {
     "qwen-tts": {
@@ -275,13 +280,6 @@ AUDIO_ENGINE_PROFILES: dict[str, dict[str, Any]] = {
         "image": CHATTERBOX_IMAGE,
         "notes": None,
     },
-    "fish-openaudio": {
-        "label": "Fish Audio / OpenAudio",
-        "device": "gpu",
-        "capabilities": frozenset({"voice_clone"}),
-        "image": FISH_TTS_IMAGE,
-        "notes": "Requires >=24 GB VRAM (does not fit the 12 GB RTX 3060)",
-    },
     "cosyvoice": {
         "label": "CosyVoice 3",
         "device": "gpu",
@@ -302,6 +300,20 @@ AUDIO_ENGINE_PROFILES: dict[str, dict[str, Any]] = {
         "capabilities": frozenset({"voice_clone"}),
         "image": FISH_S2_IMAGE,
         "notes": "s2.cpp GGUF · hybrid CPU/GPU offload",
+    },
+    "seed-vc": {
+        "label": "Seed-VC (Live)",
+        "device": "gpu",
+        "capabilities": frozenset({"live_vc"}),
+        "image": SEED_VC_IMAGE,
+        "notes": "Real-time 16 kHz PCM16 voice conversion over WebSocket",
+    },
+    "rvc-v2": {
+        "label": "RVC v2 (Trained)",
+        "device": "gpu",
+        "capabilities": frozenset({"live_vc"}),
+        "image": RVC_IMAGE,
+        "notes": "Real-time 16 kHz PCM16 voice conversion with trained .pth + FAISS index",
     },
 }
 
@@ -379,6 +391,7 @@ AUDIO_IDLE_UNLOAD_S: float = _env_number("AUDIO_IDLE_UNLOAD_S", 900.0)
 AUDIO_URL_MAX_BYTES: int = int(_env_number("AUDIO_URL_MAX_BYTES", 25 * 1024 * 1024))
 AUDIO_LOAD_TIMEOUT_S: float = _env_number("AUDIO_LOAD_TIMEOUT_S", 180.0)
 AUDIO_REQUEST_TIMEOUT_S: float = _env_number("AUDIO_REQUEST_TIMEOUT_S", 300.0)
+TRAIN_WATCH_POLL_S: float = _env_number("AUDIO_TRAIN_WATCH_POLL_S", 2.0)
 
 _cpu_tts_started: bool = False
 _cpu_tts_variant: str | None = None
@@ -998,6 +1011,7 @@ async def _start_audio_container(
     gpu: bool,
     label: str,
     env: dict[str, str] | None = None,
+    extra_mounts: list[str] | None = None,
 ) -> None:
     await _host._podman_exec("rm", "--ignore", "-f", container, timeout=_host.PODMAN_TIMEOUT_S)
     args = ["run", "-d", "--name", container, "--network", _host.ENGINE_NETWORK]
@@ -1006,6 +1020,9 @@ async def _start_audio_container(
     args += _memory_limit_args()
     models_host = _host.MODELS_HOST_DIR or "/models"
     args += ["-v", f"{models_host}:/models:ro,z"]
+    if extra_mounts:
+        for mount in extra_mounts:
+            args += ["-v", mount]
     if env:
         for k, v in env.items():
             args += ["-e", f"{k}={v}"]
@@ -1051,6 +1068,7 @@ async def _ensure_cpu_tts_sidecar(
     *,
     variant: str | None = None,
     env: dict[str, str] | None = None,
+    extra_mounts: list[str] | None = None,
 ) -> None:
     global _cpu_tts_started, _cpu_tts_variant, _cpu_tts_last_used
     now = asyncio.get_running_loop().time()
@@ -1072,6 +1090,7 @@ async def _ensure_cpu_tts_sidecar(
             gpu=False,
             label="CPU audio sidecar",
             env=env,
+            extra_mounts=extra_mounts,
         )
         _cpu_tts_started = True
         _cpu_tts_variant = variant
@@ -1191,6 +1210,13 @@ def _voice_meta(vdir: Path, raw_meta: dict[str, Any] | None = None) -> dict[str,
     meta["demo_language"] = meta.get("demo_language")
     meta["demo_duration_s"] = meta.get("demo_duration_s")
     meta["best_profile"] = meta.get("best_profile")
+    meta["rvc_ready"] = (vdir / "rvc" / "model.pth").is_file()
+    meta["cosyvoice_lora_ready"] = (vdir / "cosyvoice" / "adapter.pt").is_file()
+    meta["f5_lora_ready"] = (vdir / "f5-tts" / "adapter.pt").is_file()
+    meta["qwen_sft_ready"] = (
+        (vdir / "qwen-tts" / "adapter.pt").is_file()
+        or (vdir / "qwen-tts" / "model.gguf").is_file()
+    )
     return meta
 
 
@@ -1223,6 +1249,24 @@ def _load_voice(voice_id: str) -> tuple[dict, bytes]:
     except OSError as exc:
         raise HTTPException(500, f"Failed to read voice {voice_id!r}: {exc}") from exc
     return meta, wav_bytes
+
+
+def _load_voice_wav(voice_id: str) -> bytes:
+    """Load ref.wav bytes for voice_id, raising HTTPException if invalid or missing."""
+    vdir = _voice_dir(voice_id)
+    wav_path = vdir / "ref.wav"
+    if not wav_path.is_file():
+        raise HTTPException(404, f"Voice {voice_id!r} not found")
+    try:
+        return wav_path.read_bytes()
+    except OSError as exc:
+        raise HTTPException(500, f"Failed to read voice {voice_id!r}: {exc}") from exc
+
+
+def _touch_gpu_idle() -> None:
+    """Refresh main's idle-unload timestamp during active GPU streaming."""
+    if _host is not None and hasattr(_host, "_engine_idle_since"):
+        _host._engine_idle_since = asyncio.get_running_loop().time()
 
 
 def _find_clip(clip_id: str) -> tuple[Path, Path, dict[str, Any]]:
@@ -1531,11 +1575,27 @@ class CompareRequest(BaseModel):
     expected_text: str | None = None
 
 
+class TrainVoiceRequest(BaseModel):
+    voice_id: str | None = None
+    voice_ids: list[str] | None = None
+    engine: str = Field(default="rvc-v2")
+    epochs: int = Field(default=100, ge=1, le=2000)
+    batch_size: int = Field(default=4, ge=1, le=32)
+    learning_rate: float = Field(default=1e-4, gt=0.0, le=1.0)
+    f0_method: str = Field(default="rmvpe")
+    sample_rate: int = Field(default=40000, ge=16000, le=48000)
+    input_files: list[str] | None = None
+
+
 def build_router(host: Any) -> APIRouter:
     """Create the /v1/audio/* APIRouter bound to main's shared helpers."""
     global _host
     _host = host
     router = APIRouter(prefix="/v1/audio", tags=["audio"])
+    _train_jobs: dict[str, dict[str, Any]] = {}
+
+    def _has_active_train_job() -> bool:
+        return any(not meta.get("gpu_released") for meta in _train_jobs.values())
 
     @router.get("/status")
     async def audio_status(request: Request):
@@ -2097,6 +2157,34 @@ def build_router(host: Any) -> APIRouter:
                     payload["instruct"] = instruct.strip()
 
         target_engine = _engine_for_model(target_model)
+        gpu_extra_mounts: list[str] | None = None
+        cpu_extra_mounts: list[str] | None = None
+        if target_engine in ("cosyvoice", "f5-tts") and (voice_id or "").strip():
+            voices_root = _voices_root()
+            gpu_extra_mounts = [f"{voices_root}:/voices:rw,z"]
+            vdir = _voice_dir(voice_id.strip())
+            adapter_sub = "cosyvoice" if target_engine == "cosyvoice" else "f5-tts"
+            adapter_file = vdir / adapter_sub / "adapter.pt"
+            if adapter_file.is_file():
+                payload["adapter_path"] = f"/voices/{adapter_file.relative_to(voices_root).as_posix()}"
+        elif target_engine == "qwen-tts" and (voice_id or "").strip():
+            try:
+                vdir = _voice_dir(voice_id.strip())
+            except HTTPException:
+                vdir = None
+            if vdir is not None:
+                voices_root = _voices_root()
+                qwen_adapter = vdir / "qwen-tts" / "adapter.pt"
+                qwen_gguf = vdir / "qwen-tts" / "model.gguf"
+                if qwen_adapter.is_file() or qwen_gguf.is_file():
+                    mounts = [f"{voices_root}:/voices:rw,z"]
+                    gpu_extra_mounts = mounts
+                    cpu_extra_mounts = mounts
+                    if qwen_adapter.is_file():
+                        payload["adapter_path"] = f"/voices/{qwen_adapter.relative_to(voices_root).as_posix()}"
+                    if qwen_gguf.is_file():
+                        payload["gguf_path"] = f"/voices/{qwen_gguf.relative_to(voices_root).as_posix()}"
+
         for param_name, param_val, allowed_engines in (
             ("cfg_strength", cfg_strength, frozenset({"f5-tts"})),
             ("exaggeration", exaggeration, frozenset({"chatterbox"})),
@@ -2110,6 +2198,11 @@ def build_router(host: Any) -> APIRouter:
 
         t0 = time.perf_counter()
         if target_device == "gpu":
+            if _has_active_train_job():
+                raise HTTPException(
+                    409,
+                    "A voice training job is currently active on the GPU; wait for it to finish or cancel it before running GPU speech synthesis",
+                )
             alias = f"audio:qwen-tts:{qwen_variant}" if qwen_variant else f"audio:{target_model}"
 
             async def _start_gpu() -> None:
@@ -2120,6 +2213,7 @@ def build_router(host: Any) -> APIRouter:
                     gpu=True,
                     label=f"GPU audio engine ({target_model})",
                     env=container_env,
+                    extra_mounts=gpu_extra_mounts,
                 )
                 _gpu_audio_container_active = True
 
@@ -2146,7 +2240,12 @@ def build_router(host: Any) -> APIRouter:
                 finally:
                     await _host.release_engine()
         else:
-            await _ensure_cpu_tts_sidecar(image, variant=qwen_variant, env=container_env)
+            await _ensure_cpu_tts_sidecar(
+                image,
+                variant=qwen_variant,
+                env=container_env,
+                extra_mounts=cpu_extra_mounts,
+            )
             try:
                 if qwen_needs_voice_registration:
                     await _register_qwen_voice(
@@ -2682,5 +2781,447 @@ def build_router(host: Any) -> APIRouter:
             _qwen_downloads.pop(key, None)
             return {"status": "deleted", "engine": eng, "id": key, "filename": entry["filename"]}
         raise HTTPException(404, f"Unknown audio engine catalog: {engine!r}")
+
+    @router.websocket("/live")
+    async def live_voice_conversion(websocket: WebSocket) -> None:
+        """Real-time streaming voice conversion relay to seed-vc or rvc-v2 GPU container."""
+        await websocket.accept()
+        try:
+            _host.check_auth(websocket)
+            _require_enabled()
+        except HTTPException as exc:
+            try:
+                await websocket.send_text(json.dumps({"type": "error", "detail": str(exc.detail)}))
+            finally:
+                await websocket.close(code=1008)
+            return
+
+        try:
+            init_text = await websocket.receive_text()
+            cfg = json.loads(init_text)
+            if not isinstance(cfg, dict):
+                raise ValueError("Handshake must be a JSON object")
+
+            engine = str(cfg.get("engine") or "seed-vc").strip()
+            if engine not in ("seed-vc", "rvc-v2"):
+                raise ValueError(f"Unsupported live_vc engine: {engine!r}")
+
+            voice_id = str(cfg.get("voice_id") or "").strip()
+            if not voice_id:
+                raise ValueError("voice_id is required")
+
+            if engine == "seed-vc":
+                ref_wav_bytes = _load_voice_wav(voice_id)
+                upstream_cfg: dict[str, Any] = {
+                    "ref_audio_b64": base64.b64encode(ref_wav_bytes).decode("ascii"),
+                    "sample_rate": int(cfg.get("sample_rate", 16000)),
+                    "f0_condition": bool(cfg.get("f0_condition", True)),
+                    "pitch_shift": float(cfg.get("pitch_shift", 0.0)),
+                    "diffusion_steps": int(cfg.get("diffusion_steps", 10)),
+                    "inference_cfg_rate": float(cfg.get("inference_cfg_rate", 0.7)),
+                }
+                for opt_key in ("auto_f0_adjust", "chunk_ms", "overlap_ms", "emit_metrics"):
+                    if opt_key in cfg:
+                        upstream_cfg[opt_key] = cfg[opt_key]
+                target_image = SEED_VC_IMAGE
+                gpu_alias = "audio:seed-vc"
+                extra_mounts = None
+            else:
+                vdir = _voice_dir(voice_id)
+                rvc_dir = vdir / "rvc"
+                model_file = rvc_dir / "model.pth"
+                if not model_file.is_file():
+                    raise ValueError(
+                        f"Voice {voice_id!r} has not been trained for RVC yet (missing rvc/model.pth)"
+                    )
+                rel = vdir.relative_to(_voices_root()).as_posix()
+                index_file = rvc_dir / "added.index"
+                upstream_cfg = {
+                    "model_path": f"/voices/{rel}/rvc/model.pth",
+                    "index_path": f"/voices/{rel}/rvc/added.index" if index_file.is_file() else None,
+                    "sample_rate": int(cfg.get("sample_rate", 16000)),
+                    "pitch_shift": float(cfg.get("pitch_shift", 0.0)),
+                    "index_rate": float(cfg.get("index_rate", 0.75)),
+                    "protect": float(cfg.get("protect", 0.33)),
+                    "f0_method": str(cfg.get("f0_method") or "fcpe"),
+                }
+                for opt_key in ("chunk_ms", "overlap_ms", "emit_metrics"):
+                    if opt_key in cfg:
+                        upstream_cfg[opt_key] = cfg[opt_key]
+                target_image = RVC_IMAGE
+                gpu_alias = "audio:rvc-v2"
+                extra_mounts = [f"{_voices_root()}:/voices:rw,z"]
+        except WebSocketDisconnect:
+            return
+        except HTTPException as exc:
+            await websocket.send_text(json.dumps({"type": "error", "detail": str(exc.detail)}))
+            await websocket.close(code=1008)
+            return
+        except Exception as exc:
+            await websocket.send_text(json.dumps({"type": "error", "detail": str(exc)}))
+            await websocket.close(code=1008)
+            return
+
+        async def _start_gpu() -> None:
+            global _gpu_audio_container_active
+            await _start_audio_container(
+                AUDIO_GPU_CONTAINER,
+                target_image,
+                gpu=True,
+                label=f"GPU audio engine ({engine})",
+                extra_mounts=extra_mounts,
+            )
+            _gpu_audio_container_active = True
+
+        try:
+            await _host.acquire_audio_gpu(gpu_alias, _start_gpu)
+        except Exception as exc:
+            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            try:
+                await websocket.send_text(json.dumps({"type": "error", "detail": str(detail)}))
+                await websocket.close(code=1011)
+            except Exception:
+                pass
+            return
+
+        upstream_url = f"ws://{AUDIO_GPU_CONTAINER}:{AUDIO_PORT}/ws/live"
+        try:
+            async with websockets.connect(
+                upstream_url,
+                open_timeout=10.0,
+                max_size=None,
+            ) as upstream_ws:
+                await upstream_ws.send(json.dumps(upstream_cfg))
+                _touch_gpu_idle()
+
+                async def _client_to_upstream() -> None:
+                    while True:
+                        msg = await websocket.receive()
+                        if msg.get("type") == "websocket.disconnect":
+                            break
+                        _touch_gpu_idle()
+                        if msg.get("bytes") is not None:
+                            await upstream_ws.send(msg["bytes"])
+                        elif msg.get("text") is not None:
+                            await upstream_ws.send(msg["text"])
+
+                async def _upstream_to_client() -> None:
+                    async for message in upstream_ws:
+                        _touch_gpu_idle()
+                        if isinstance(message, bytes):
+                            await websocket.send_bytes(message)
+                        else:
+                            await websocket.send_text(message)
+
+                t_in = asyncio.create_task(_client_to_upstream())
+                t_out = asyncio.create_task(_upstream_to_client())
+                try:
+                    _done, pending = await asyncio.wait(
+                        {t_in, t_out},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    for task in _done:
+                        exc = task.exception()
+                        if exc is not None and not isinstance(
+                            exc, (WebSocketDisconnect, websockets.exceptions.ConnectionClosed)
+                        ):
+                            raise exc
+                finally:
+                    for task in (t_in, t_out):
+                        if not task.done():
+                            task.cancel()
+        except (WebSocketDisconnect, websockets.exceptions.ConnectionClosed):
+            pass
+        except Exception as exc:
+            try:
+                await websocket.send_text(
+                    json.dumps({"type": "error", "detail": f"{engine} stream error: {exc}"})
+                )
+                await websocket.close(code=1011)
+            except Exception:
+                pass
+        finally:
+            await _host.release_engine()
+            try:
+                await websocket.close()
+            except Exception:
+                pass
+
+    def _collect_voice_train_wavs(vdir: Path, input_files: list[str] | None) -> list[Path]:
+        if input_files:
+            resolved: list[Path] = []
+            vdir_res = vdir.resolve()
+            for rel in input_files:
+                cand = (vdir / rel).resolve()
+                if not cand.is_relative_to(vdir_res) or not cand.is_file():
+                    raise HTTPException(400, f"Invalid or missing training WAV: {rel!r}")
+                resolved.append(cand)
+            return resolved
+
+        wavs: list[Path] = []
+        ref_wav = vdir / "ref.wav"
+        if ref_wav.is_file():
+            wavs.append(ref_wav)
+        originals_dir = vdir / "originals"
+        if originals_dir.is_dir():
+            for p in sorted(originals_dir.rglob("*.wav")):
+                if p.is_file():
+                    wavs.append(p)
+        if not wavs:
+            raise HTTPException(400, f"No training WAV files found for voice {vdir.name!r}")
+        return wavs
+
+    def _map_train_paths(data: dict[str, Any]) -> dict[str, Any]:
+        out = dict(data)
+        voices_root = _voices_root()
+        for key in ("model_path", "index_path", "adapter_path", "gguf_path"):
+            val = out.get(key)
+            if isinstance(val, str) and val.startswith("/voices/"):
+                rel = val[len("/voices/") :]
+                out[key] = str(voices_root / rel)
+        return out
+
+    async def _release_train_gpu(job_id: str, meta: dict[str, Any] | None = None) -> None:
+        target = meta if meta is not None else _train_jobs.get(job_id)
+        if target and not target.get("gpu_released"):
+            target["gpu_released"] = True
+            await _host.release_engine()
+        if target:
+            watcher = target.get("watcher")
+            if watcher is not None and not watcher.done() and watcher is not asyncio.current_task():
+                watcher.cancel()
+
+    async def _watch_train_job(job_id: str, meta: dict[str, Any]) -> None:
+        container = str(meta.get("container") or AUDIO_GPU_CONTAINER)
+        should_release = True
+        try:
+            while not meta.get("gpu_released"):
+                await asyncio.sleep(TRAIN_WATCH_POLL_S)
+                if meta.get("gpu_released"):
+                    break
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)
+                ) as client:
+                    r = await client.get(f"http://{container}:{AUDIO_PORT}/train/{job_id}")
+                if r.status_code == 404 or r.status_code >= 400:
+                    break
+                data = r.json()
+                if data.get("status") in ("completed", "failed", "cancelled"):
+                    break
+                _touch_gpu_idle()
+        except asyncio.CancelledError:
+            should_release = False
+        except httpx.HTTPError:
+            pass
+        except Exception:
+            pass
+        finally:
+            if should_release:
+                await _release_train_gpu(job_id, meta)
+
+    @router.post("/train", status_code=202)
+    async def start_voice_training(req: TrainVoiceRequest, request: Request) -> dict[str, Any]:
+        """Start an asynchronous RVC v2 or TTS LoRA training job with exclusive GPU swap."""
+        _host.check_auth(request)
+        _require_enabled()
+
+        engine = req.engine.strip().lower()
+        supported_engines = ("rvc-v2", "cosyvoice-lora", "f5-lora", "qwen-sft")
+        if engine not in supported_engines:
+            raise HTTPException(
+                400,
+                f"Unsupported training engine {req.engine!r}; supported: {list(supported_engines)}",
+            )
+
+        target_voice_ids: list[str] = []
+        if req.voice_ids:
+            target_voice_ids = [v.strip() for v in req.voice_ids if v and v.strip()]
+        elif req.voice_id and req.voice_id.strip():
+            target_voice_ids = [req.voice_id.strip()]
+        if not target_voice_ids:
+            raise HTTPException(400, "voice_id or voice_ids is required")
+
+        primary_voice_id = target_voice_ids[0]
+        primary_vdir = _voice_dir(primary_voice_id)
+        voices_root = _voices_root()
+
+        if engine == "rvc-v2":
+            wav_paths: list[Path] = []
+            for vid in target_voice_ids:
+                wav_paths.extend(_collect_voice_train_wavs(_voice_dir(vid), req.input_files))
+            container_wavs = [f"/voices/{p.relative_to(voices_root).as_posix()}" for p in wav_paths]
+            container_out = f"/voices/{primary_vdir.relative_to(voices_root).as_posix()}/rvc"
+            gpu_alias = "audio:rvc-train"
+            image = RVC_IMAGE
+            label = "GPU audio trainer (rvc-v2)"
+            train_payload: dict[str, Any] = {
+                "voice_id": primary_voice_id,
+                "input_wavs": container_wavs,
+                "output_dir": container_out,
+                "sample_rate": req.sample_rate,
+                "f0_method": req.f0_method,
+                "epochs": req.epochs,
+                "batch_size": req.batch_size,
+            }
+        else:
+            samples: list[dict[str, str]] = []
+            for vid in target_voice_ids:
+                vdir = _voice_dir(vid)
+                meta_path = vdir / "meta.json"
+                ref_text = ""
+                if meta_path.is_file():
+                    try:
+                        vmeta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        ref_text = str(vmeta.get("ref_text") or "").strip()
+                    except (OSError, json.JSONDecodeError):
+                        ref_text = ""
+                if not ref_text:
+                    raise HTTPException(
+                        400,
+                        f"Voice {vid!r} has no ref_text in meta.json; ref_text is required for TTS LoRA training",
+                    )
+                for p in _collect_voice_train_wavs(vdir, req.input_files):
+                    samples.append(
+                        {
+                            "wav_path": f"/voices/{p.relative_to(voices_root).as_posix()}",
+                            "ref_text": ref_text,
+                        }
+                    )
+
+            if engine == "cosyvoice-lora":
+                out_sub = "cosyvoice"
+                gpu_alias = "audio:cosyvoice"
+                image = COSYVOICE_IMAGE
+                label = "GPU audio trainer (cosyvoice-lora)"
+            elif engine == "f5-lora":
+                out_sub = "f5-tts"
+                gpu_alias = "audio:f5-tts"
+                image = F5_TTS_IMAGE
+                label = "GPU audio trainer (f5-lora)"
+            else:
+                out_sub = "qwen-tts"
+                gpu_alias = "audio:qwen-tts"
+                image = QWEN_TTS_GPU_IMAGE
+                label = "GPU audio trainer (qwen-sft)"
+
+            container_out = f"/voices/{primary_vdir.relative_to(voices_root).as_posix()}/{out_sub}"
+            train_payload = {
+                "voice_id": primary_voice_id,
+                "samples": samples,
+                "epochs": req.epochs,
+                "learning_rate": req.learning_rate,
+                "output_dir": container_out,
+            }
+
+        async def _start_gpu() -> None:
+            global _gpu_audio_container_active
+            await _start_audio_container(
+                AUDIO_GPU_CONTAINER,
+                image,
+                gpu=True,
+                label=label,
+                extra_mounts=[f"{voices_root}:/voices:rw,z"],
+            )
+            _gpu_audio_container_active = True
+
+        if _has_active_train_job():
+            raise HTTPException(
+                409,
+                "A voice training job is already active on the GPU; wait for it to finish or cancel it first",
+            )
+
+        await _host.acquire_audio_gpu(gpu_alias, _start_gpu)
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)
+            ) as client:
+                r = await client.post(
+                    f"http://{AUDIO_GPU_CONTAINER}:{AUDIO_PORT}/train",
+                    json=train_payload,
+                )
+            if r.status_code >= 400:
+                raise HTTPException(r.status_code, r.text[:300])
+            data = _map_train_paths(r.json())
+            _touch_gpu_idle()
+            job_id = data["job_id"]
+            meta: dict[str, Any] = {
+                "voice_id": primary_voice_id,
+                "engine": engine,
+                "container": AUDIO_GPU_CONTAINER,
+                "gpu_released": False,
+                "watcher": None,
+            }
+            _train_jobs[job_id] = meta
+            meta["watcher"] = asyncio.create_task(_watch_train_job(job_id, meta))
+            return data
+        except HTTPException:
+            await _host.release_engine()
+            raise
+        except httpx.HTTPError as exc:
+            await _host.release_engine()
+            raise HTTPException(503, f"Audio trainer unreachable: {exc}") from exc
+        except Exception:
+            await _host.release_engine()
+            raise
+
+    @router.get("/train/{job_id}")
+    async def get_voice_training_status(job_id: str, request: Request) -> dict[str, Any]:
+        """Poll status and progress metrics for a voice training job."""
+        _host.check_auth(request)
+        _require_enabled()
+
+        if job_id not in _train_jobs:
+            raise HTTPException(404, f"Training job not found: {job_id}")
+
+        container = str(_train_jobs[job_id].get("container") or AUDIO_GPU_CONTAINER)
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)
+            ) as client:
+                r = await client.get(f"http://{container}:{AUDIO_PORT}/train/{job_id}")
+        except httpx.HTTPError as exc:
+            await _release_train_gpu(job_id)
+            raise HTTPException(503, f"Audio trainer unreachable: {exc}") from exc
+
+        if r.status_code == 404:
+            await _release_train_gpu(job_id)
+            raise HTTPException(404, f"Training job not found: {job_id}")
+        if r.status_code >= 400:
+            raise HTTPException(r.status_code, r.text[:300])
+
+        data = _map_train_paths(r.json())
+        _touch_gpu_idle()
+        if data.get("status") in ("completed", "failed", "cancelled"):
+            await _release_train_gpu(job_id)
+        return data
+
+    @router.delete("/train/{job_id}")
+    async def cancel_voice_training(job_id: str, request: Request) -> dict[str, Any]:
+        """Cancel a running or queued voice training job and release GPU."""
+        _host.check_auth(request)
+        _require_enabled()
+
+        if job_id not in _train_jobs:
+            raise HTTPException(404, f"Training job not found: {job_id}")
+
+        container = str(_train_jobs[job_id].get("container") or AUDIO_GPU_CONTAINER)
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(AUDIO_REQUEST_TIMEOUT_S, connect=10.0)
+            ) as client:
+                r = await client.delete(f"http://{container}:{AUDIO_PORT}/train/{job_id}")
+        except httpx.HTTPError as exc:
+            await _release_train_gpu(job_id)
+            raise HTTPException(503, f"Audio trainer unreachable: {exc}") from exc
+
+        await _release_train_gpu(job_id)
+        if r.status_code == 404:
+            raise HTTPException(404, f"Training job not found: {job_id}")
+        if r.status_code >= 400:
+            raise HTTPException(r.status_code, r.text[:300])
+        return _map_train_paths(r.json())
 
     return router
