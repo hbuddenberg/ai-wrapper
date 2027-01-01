@@ -9,7 +9,7 @@ RUN ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/li
 ENV LIBRARY_PATH=/usr/local/cuda/lib64/stubs
 # Pinned to a commit SHA for reproducible/deterministic builds (default branch:
 # master). Override via --build-arg SOURCE_REF=<ref> or the ENGINE_SOURCE_REF var.
-ARG SOURCE_REF=6333c16d0b7fbcd6a7636f1762e7242f3824e351
+ARG SOURCE_REF=2836c22f36f803f83b7bf6804f52f3d8ace96562
 COPY ui.stub.h /tmp/ui.stub.h
 COPY extract_flags.py /tmp/extract_flags.py
 WORKDIR /src
