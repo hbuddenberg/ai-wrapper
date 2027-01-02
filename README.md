@@ -26,7 +26,8 @@ llama-engine.service (quadlet, ONE model in VRAM at a time)
   ├─▶ llama-bonsai  ← PrismML-Eng/llama.cpp branch prism (ternary PQ2_0)
   ├─▶ llama-ingx    ← sudoingX/llama.cpp qwen4-rtx3060 (kernels for 12 GB MoE)
   ├─▶ llama-rstrata ← RustingStrata (Rust GGUF engine, mmap experts, NVRTC)
-  └─▶ llama-strata  ← Niko1221/Strata (.strata MoE packs, env-driven entrypoint)
+  ├─▶ llama-strata  ← Niko1221/Strata (.strata MoE packs, env-driven entrypoint)
+  └─▶ llama-fermion ← Fermion Research runtime (Neutrino-2 .weights, `fermion serve`)
         │
         └── models from host NVMe (~/models/<alias>/config.toml)
 
@@ -67,9 +68,13 @@ llama-switch --set ornith-1.0-9b-heretic-mtp atomic  # equivalent classic order
 - `--set <engine>` persists the engine choice into the model's config.toml.
 - Engine dialects live in `llama_switch_render.py` (next to the script):
   llama-server flags for `llama-*` (tom/atomic/bonsai/cuda/bel/ingx);
-  `rustingstrata serve` (rstrata) and env-driven
-  `Exec=run` (strata). Only `ctx_size` and `extra` carry over to the
-  non-llama engines (`mmproj` is ignored with a warning; for strata `extra`
+  `rustingstrata serve` (rstrata), env-driven
+  `Exec=run` (strata) and `fermion serve neutrino-2 ...` (fermion; weights
+  found via `FERMION_MODEL_DIR=/models/<alias>`, `UserNS=keep-id`; the
+  closed runtime is under the Fermion Community License 1.1, personal
+  non-commercial use, attribution "Powered by Neutrino, Fermion Research";
+  reference config in `llama-fermion/neutrino-2.config.toml`). Only `ctx_size`
+  and `extra` carry over to the non-llama engines (`mmproj` is ignored with a warning; for strata `extra`
   becomes `STRATA_SET`, so its `extra` words must be `KEY=VALUE`; anything
   else is refused with an ERROR and nothing is written). The ai-wrapper
   does not hand its client key to strata/rstrata: it generates a random

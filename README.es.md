@@ -26,7 +26,8 @@ llama-engine.service (quadlet, UN modelo en VRAM a la vez)
   ├─▶ llama-bonsai  ← PrismML-Eng/llama.cpp rama prism (ternary PQ2_0)
   ├─▶ llama-ingx    ← sudoingX/llama.cpp qwen4-rtx3060 (kernels para MoE en 12 GB)
   ├─▶ llama-rstrata ← RustingStrata (motor GGUF en Rust, expertos mmap, NVRTC)
-  └─▶ llama-strata  ← Niko1221/Strata (packs .strata, entrypoint por env)
+  ├─▶ llama-strata  ← Niko1221/Strata (packs .strata, entrypoint por env)
+  └─▶ llama-fermion ← runtime de Fermion Research (pesos .weights de Neutrino-2, `fermion serve`)
         │
         └── modelos en NVMe del host (~/models/<alias>/config.toml)
 
@@ -59,8 +60,13 @@ llama-switch --set ornith-1.0-9b-heretic-mtp atomic  # orden clásico equivalent
 - `--set <engine>` persiste la elección en el config.toml del modelo.
 - Los dialectos por engine viven en `llama_switch_render.py` (junto al
   script): flags de llama-server para `llama-*` (tom/atomic/bonsai/cuda/bel/
-  ingx); `rustingstrata serve` (rstrata) y
-  `Exec=run` por variables de entorno (strata). Solo `ctx_size` y `extra`
+  ingx); `rustingstrata serve` (rstrata),
+  `Exec=run` por variables de entorno (strata) y `fermion serve neutrino-2 ...`
+  (fermion; los pesos se hallan con `FERMION_MODEL_DIR=/models/<alias>`,
+  `UserNS=keep-id`; el runtime cerrado va bajo la Fermion Community License
+  1.1, solo uso personal no comercial, atribución "Powered by Neutrino,
+  Fermion Research"; config de referencia en
+  `llama-fermion/neutrino-2.config.toml`). Solo `ctx_size` y `extra`
   pasan a los engines no-llama (`mmproj` se ignora con aviso; en strata
   `extra` se vuelve `STRATA_SET`, así que sus palabras deben ser
   `KEY=VALUE`; cualquier otra se rechaza con ERROR y no se escribe nada).

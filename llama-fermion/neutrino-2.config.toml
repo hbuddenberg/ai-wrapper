@@ -1,0 +1,25 @@
+# Reference config for Neutrino-2 (Fermion Research) on the llama-fermion engine.
+# Copy to ~/models/neutrino-2/config.toml next to neutrino-2-server.weights and
+# neutrino-2-draft-server.weights (the runtime finds both via FERMION_MODEL_DIR=/models/<alias>).
+#
+# Measured on the NUC (RTX 3060 12 GiB, fermion-research 0.3.46, --ctx 65k --kv compact --parallel 1):
+#   decode median 141 t/s (141.38 / 140.71 / 140.99), TTFT 0.05-0.09 s, prefill ~2,030-2,240 t/s,
+#   ready in ~31 s, peak VRAM 8.0 GiB (defaults, 131K ctx: 137 t/s, 6.7 GiB).
+#   Same bench.py with Qwen4 GSQ IQ3_XXS for reference: Strata Compact 61.5 t/s decode / 1959 prefill,
+#   Betelgeuse 21.9 / 471 (a different model: quality goes through the Batería).
+#
+# Licence: Fermion Community License 1.1 — personal non-commercial use; attribution
+# "Powered by Neutrino, Fermion Research"; no distillation. The NVIDIA serving runtime is proprietary.
+
+[model]
+alias  = "neutrino-2"
+engine = "llama-fermion"
+file   = "neutrino-2-server.weights"
+
+[args]
+ctx_size     = 65536
+load_timeout = 600
+default_max_tokens = 4096
+supports_reasoning = true
+supports_tools = true
+extra        = ["--kv", "compact", "--parallel", "1", "--stuck-detector", "enforce"]

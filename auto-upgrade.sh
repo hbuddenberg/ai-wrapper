@@ -60,15 +60,20 @@ fi
 if [ "$need_recreate" = 1 ]; then
     if podman ps --format '{{.Names}}' | grep -qx 'llama-engine'; then
         log "ai-wrapper: imagen nueva PERO hay un engine cargado — recreación diferida"
-    elif (cd "$INFRA_DIR" && podman-compose up -d --force-recreate --no-deps ai-wrapper >>"$LOG" 2>&1); then
-        sleep 5
-        if curl -sf --max-time 5 http://localhost:5128/health >/dev/null 2>&1; then
-            log "ai-wrapper: recreado y saludable"
-        else
-            log "WARN: ai-wrapper recreado pero /health no respondió aún"
-        fi
     else
-        log "ERROR: recreación de ai-wrapper falló (ver $LOG)"
+        # compose bind-mounts this dir into ai-wrapper; it must exist on a fresh host.
+        cache_dir="${ENGINE_CACHE_HOST_DIR:-/var/home/hbuddenberg/.cache/llama-engine}"
+        mkdir -p "$cache_dir" 2>>"$LOG" || log "WARN: no se pudo crear el cache dir $cache_dir"
+        if (cd "$INFRA_DIR" && podman-compose up -d --force-recreate --no-deps ai-wrapper >>"$LOG" 2>&1); then
+            sleep 5
+            if curl -sf --max-time 5 http://localhost:5128/health >/dev/null 2>&1; then
+                log "ai-wrapper: recreado y saludable"
+            else
+                log "WARN: ai-wrapper recreado pero /health no respondió aún"
+            fi
+        else
+            log "ERROR: recreación de ai-wrapper falló (ver $LOG)"
+        fi
     fi
 fi
 

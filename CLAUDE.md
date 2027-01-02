@@ -23,6 +23,7 @@ Action (no nested `.git`, no per-subdir remote):
 - `llama-ingx/` — CUDA build of sudoingX's `qwen4-rtx3060` llama.cpp fork (kernels for experts-in-RAM + MoE cache on 12 GB cards).
 - `llama-rstrata/` — RustingStrata engine image (pure-Rust GGUF engine, CUDA via NVRTC, mmap experts).
 - `llama-strata/` — Niko1221/Strata engine image (MoE packs; `.strata` packs + tokenizer folder; env-driven entrypoint).
+- `llama-fermion/` — Fermion runtime image serving Neutrino-2 (`fermion serve neutrino-2`; the NVIDIA runtime is proprietary, the weights are under the Fermion Community License 1.1).
 
 Everything lives in this single repo — no nested `.git`, no per-subdir
 remote. The `*/.github/workflows/deploy.yml` files inside each subdir are
@@ -70,7 +71,8 @@ cp env.example .env && podman-compose up -d
 CI: path-filtered workflows in `.github/workflows/` (one per buildable
 component — `deploy-ai-wrapper.yml`, `deploy-llama-atomic.yml`,
 `deploy-llama-tom.yml`, `deploy-llama-cuda.yml`, `deploy-llama-betelgeuse.yml`,
-`deploy-llama-ingx.yml`, `deploy-llama-rstrata.yml`, `deploy-llama-strata.yml`) each push
+`deploy-llama-ingx.yml`, `deploy-llama-rstrata.yml`, `deploy-llama-strata.yml`,
+`deploy-llama-fermion.yml`) each push
 `ghcr.io/<owner>/<component>:latest` on push to main when the matching path
 changes. (`nuc-infra/` is orchestration-only and has no image.) The
 `*/.github/workflows/deploy.yml` files inside each subdir are vestigial.

@@ -415,7 +415,8 @@ def test_engine_volume_args_survives_unwritable_dir(monkeypatch, caplog):
 
 # --- STRATA_SET words must be KEY=VALUE (R3-004) ---------------------------------
 
-@pytest.mark.parametrize("bad", ["--mmap-experts", "mmap-experts", "=x", "a b=1"])
+@pytest.mark.parametrize("bad", ["--mmap-experts", "mmap-experts", "=x", "a b=1",
+                                 "--kv=q8", "-K=v", ".x=1"])
 def test_strata_extra_must_be_key_value(bad):
     entry = _entry("llama-strata", "q", "p.strata", args={"extra": ["kv=1", bad]})
     with pytest.raises(main.HTTPException) as ei:
@@ -425,8 +426,9 @@ def test_strata_extra_must_be_key_value(bad):
 
 def test_strata_extra_key_value_accepted():
     entry = _entry("llama-strata", "q", "p.strata",
-                   args={"extra": ["moe_cache_mib=2400", "a.b-c=", "threads=4"]})
-    assert main._engine_env_args(entry, "k")["STRATA_SET"] == "moe_cache_mib=2400 a.b-c= threads=4"
+                   args={"extra": ["moe_cache_mib=2400", "a.b-c=", "threads=4", "KV=q8", "a.b-c_d="]})
+    assert main._engine_env_args(entry, "k")["STRATA_SET"] == (
+        "moe_cache_mib=2400 a.b-c= threads=4 KV=q8 a.b-c_d=")
 
 
 def test_start_engine_rejects_bad_strata_extra_before_podman_run(monkeypatch):
@@ -492,6 +494,37 @@ def test_start_engine_bad_strata_extra_keeps_the_running_engine(monkeypatch):
     assert main.active_alias == "running" and main._engine_key == "old-key"
 
 
+@pytest.mark.parametrize("bad", ["--kv=q8", "-K=v", ".x=1"])
+def test_start_engine_rejects_dash_or_dot_led_strata_key_before_stop(monkeypatch, bad):
+    log = _patch_start_fakes(monkeypatch)
+    entry = _entry("llama-strata", "q", "p.strata", args={"extra": [bad]})
+    with pytest.raises(main.HTTPException) as ei:
+        asyncio.run(main.start_engine(entry))
+    assert ei.value.status_code == 503 and repr(bad) in ei.value.detail
+    assert log == []  # stop_engine and podman never called
+
+
+def test_start_engine_podman_run_failure_clears_engine_key(monkeypatch):
+    log = _patch_start_fakes(monkeypatch)
+    boom = RuntimeError("podman run boom")
+
+    async def failing_podman(*args, **kw):
+        log.append(args[0])
+        if args[0] == "run":
+            raise boom
+        return ""
+
+    monkeypatch.setattr(main, "podman", failing_podman)
+    monkeypatch.setattr(main, "active_alias", "running")
+    monkeypatch.setattr(main, "_engine_key", "")
+    with pytest.raises(RuntimeError) as ei:
+        asyncio.run(main.start_engine(_entry("llama-rstrata", "q", "m.gguf")))
+    assert ei.value is boom  # the original exception, unchanged
+    assert log == ["stop", "run"]
+    assert main._engine_key == ""
+    assert main.active_alias == "running"  # start_engine never sets it; acquire_engine does
+
+
 def test_start_engine_valid_strata_extra_still_stops_before_run(monkeypatch):
     log = _patch_start_fakes(monkeypatch)
     entry = _entry("llama-strata", "q", "p.strata", args={"extra": ["threads=4"]})
@@ -507,3 +540,120 @@ def test_strata_mmproj_warns(caplog):
         assert main.build_engine_command(entry) == ["run"]
     assert any("mmproj" in r.message.lower() and "llama-strata" in r.message
                for r in caplog.records)
+
+
+# --- llama-fermion (odd/tasks/fermion-engine.md T4b, S2-S3) -------------------------
+
+def test_engine_ports_include_fermion():
+    assert main.ENGINE_PORTS["llama-fermion"] == 5129
+    assert main.ENGINE_PORTS["llama-strata"] == 5127  # neighbours unchanged
+
+
+def test_fermion_command_carries_engine_key_not_client_key(monkeypatch):
+    monkeypatch.setattr(main, "API_KEY", "client-key")
+    entry = _entry("llama-fermion", "neutrino-2", "ignored.weights",
+                   args={"ctx_size": 65536, "extra": ["--kv", "compact", "--parallel", "1"]})
+    cmd = main.build_engine_command(entry, "engine-key")
+    assert cmd == ["fermion", "serve", "neutrino-2",
+                   "--host", "0.0.0.0", "--port", str(main.ENGINE_PORT),
+                   "--ctx", "65536", "--served-model-name", "neutrino-2",
+                   "--api-key", "engine-key",
+                   "--kv", "compact", "--parallel", "1"]
+    assert "client-key" not in cmd
+
+
+def test_fermion_command_without_ctx_or_key():
+    cmd = main.build_engine_command(_entry("llama-fermion", "neutrino-2"))
+    assert cmd == ["fermion", "serve", "neutrino-2",
+                   "--host", "0.0.0.0", "--port", str(main.ENGINE_PORT),
+                   "--served-model-name", "neutrino-2"]
+
+
+def test_fermion_mmproj_warns_and_skips(caplog):
+    entry = _entry("llama-fermion", "neutrino-2", args={"mmproj": "mm.gguf"})
+    with caplog.at_level(logging.WARNING):
+        cmd = main.build_engine_command(entry)
+    assert "--mmproj" not in cmd and "mm.gguf" not in cmd
+    assert any("mmproj" in r.message.lower() and "llama-fermion" in r.message
+               for r in caplog.records)
+
+
+def test_fermion_env_args():
+    env = main._engine_env_args(_entry("llama-fermion", "neutrino-2"), "engine-key")
+    assert env == {"FERMION_MODEL_DIR": "/models/neutrino-2",
+                   "HF_HUB_OFFLINE": "1", "FERMION_NO_UPDATE_CHECK": "1"}
+
+
+def test_fermion_env_args_user_env_wins():
+    entry = _entry("llama-fermion", "neutrino-2", env={"HF_HUB_OFFLINE": "0", "FERMION_HOME": "/data"})
+    env = main._engine_env_args(entry, "engine-key")
+    assert env["HF_HUB_OFFLINE"] == "0" and env["FERMION_HOME"] == "/data"
+    assert env["FERMION_MODEL_DIR"] == "/models/neutrino-2"
+
+
+def test_fermion_volume_args(monkeypatch):
+    monkeypatch.setattr(main, "ENGINE_CACHE_HOST_DIR", "/hostcache")
+    monkeypatch.setattr(main.os, "makedirs", lambda *a, **k: None)
+    assert main._engine_volume_args("llama-fermion") == ["-v", "/hostcache/llama-fermion:/data:z"]
+
+
+def test_fermion_volume_args_creates_host_dir(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "ENGINE_CACHE_HOST_DIR", str(tmp_path / "cache"))
+    main._engine_volume_args("llama-fermion")
+    assert (tmp_path / "cache" / "llama-fermion").is_dir()
+
+
+def test_fermion_auth_headers_use_engine_key(monkeypatch):
+    monkeypatch.setattr(main, "API_KEY", "client-key")
+    monkeypatch.setattr(main, "_engine_key", "engine-key")
+    assert main._engine_auth_headers("llama-fermion") == {"Authorization": "Bearer engine-key"}
+
+
+def test_upstream_chunks_sends_engine_key_for_fermion(monkeypatch):
+    calls = []
+    monkeypatch.setattr(main, "API_KEY", "client-key")
+    monkeypatch.setattr(main, "_engine_key", "engine-key")
+    monkeypatch.setattr(main.httpx, "AsyncClient", _stream_client(calls))
+    monkeypatch.setitem(main._registry, "m", _entry("llama-fermion", "m"))
+    monkeypatch.setattr(main, "active_alias", "m")
+
+    async def run():
+        return [c async for c in main._upstream_chunks("http://x", {})]
+    asyncio.run(run())
+    assert calls == [{"Authorization": "Bearer engine-key"}]
+
+
+def test_start_engine_fermion_run_args(monkeypatch):
+    monkeypatch.setattr(main, "ENGINE_CACHE_HOST_DIR", "")
+    run = _drive_start_engine(monkeypatch, _entry("llama-fermion", "neutrino-2", "x.weights",
+                                                  args={"ctx_size": 65536}))
+    assert "client-key" not in run
+    key = run[run.index("--api-key") + 1]
+    assert len(key) >= 32 and key == main._engine_key
+    envs = [run[i + 1] for i, a in enumerate(run) if a == "-e"]
+    assert sorted(envs) == ["FERMION_MODEL_DIR=/models/neutrino-2",
+                            "FERMION_NO_UPDATE_CHECK=1", "HF_HUB_OFFLINE=1"]
+    assert "--userns=keep-id" in run
+    assert "5129:8080" in run
+
+
+def test_start_engine_fermion_mounts_data_volume(monkeypatch, tmp_path):
+    _patch_start_fakes(monkeypatch)
+    runs = []
+
+    async def fake_podman(*args, **kw):
+        if args[0] == "run":
+            runs.append(list(args))
+        return ""
+    monkeypatch.setattr(main, "podman", fake_podman)
+    monkeypatch.setattr(main, "ENGINE_CACHE_HOST_DIR", str(tmp_path))
+    asyncio.run(main.start_engine(_entry("llama-fermion", "neutrino-2", "x.weights")))
+    run = runs[0]
+    assert run[run.index(f"{tmp_path}/llama-fermion:/data:z") - 1] == "-v"
+
+
+@pytest.mark.parametrize("engine", ["llama-betelgeuse", "llama-rstrata", "llama-strata"])
+def test_userns_keep_id_only_for_fermion(monkeypatch, engine):
+    run = _drive_start_engine(monkeypatch, _entry(engine, "q", "m.gguf"))
+    assert not any(a.startswith("--userns") for a in run)
+    assert not any(a.startswith("FERMION_") or a.startswith("HF_HUB") for a in run)

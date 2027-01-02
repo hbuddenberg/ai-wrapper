@@ -154,6 +154,28 @@ def test_short_override_persists_and_renders_rstrata(home):
     assert "Volume=%h/.cache/llama-engine/llama-rstrata:/cache:z\n" in text
 
 
+def test_short_override_persists_and_renders_fermion(home):
+    h, unit, _, _ = home
+    p = run(home, "gemma", "--set", "fermion")
+    assert p.returncode == 0, p.stderr
+    assert "config.toml actualizado: llama-cuda → llama-fermion (persistente)" in p.stdout
+    assert "switch → alias=gemma engine=llama-fermion" in p.stdout
+    assert "WARN: mmproj ignorado para engine llama-fermion (solo llama-server)" in p.stderr
+    assert 'engine = "llama-fermion"' in (h / "models/gemma/config.toml").read_text()
+    text = unit.read_text()
+    assert ("Exec=fermion serve neutrino-2 --host 0.0.0.0 --port 8080 --ctx 8192 --served-model-name gemma "
+            "--api-key sk-secret --jinja\n") in text
+    assert """# >>> llama-switch engine extras
+Volume=%h/.cache/llama-engine/llama-fermion:/data:z
+UserNS=keep-id
+Environment=FERMION_MODEL_DIR=/models/gemma
+Environment=HF_HUB_OFFLINE=1
+Environment=FERMION_NO_UPDATE_CHECK=1
+# <<< llama-switch engine extras
+""" in text
+    assert (h / ".cache/llama-engine/llama-fermion").is_dir()
+
+
 def test_removed_engine_is_rejected_and_changes_nothing(home):
     h, unit, _, calls = home
     cfg = h / "models/gemma/config.toml"
@@ -161,13 +183,13 @@ def test_removed_engine_is_rejected_and_changes_nothing(home):
     removed = "sep" + "pia"  # dropped engine; spelled split so the tree has no literal trace of it
     p = run(home, "gemma", "--set", removed)
     assert p.returncode == 1
-    assert p.stdout == f"ERROR: engine inválido '{removed}' (usá tom/atomic/bonsai/cuda/bel/ingx/rstrata/strata)\n"
+    assert p.stdout == f"ERROR: engine inválido '{removed}' (usá tom/atomic/bonsai/cuda/bel/ingx/rstrata/strata/fermion)\n"
     assert cfg.read_bytes() == before_cfg and unit.read_bytes() == before_unit
     assert not calls.exists()
 
 
 @pytest.mark.parametrize("short,full", [("ingx", "llama-ingx"), ("rstrata", "llama-rstrata"),
-                                        ("strata", "llama-strata")])
+                                        ("strata", "llama-strata"), ("fermion", "llama-fermion")])
 def test_short_names_accepted(home, short, full):
     h, _, _, _ = home
     if full == "llama-strata":  # STRATA_SET words must be KEY=VALUE; gemma's llama-server flag would be refused
@@ -184,7 +206,7 @@ def test_unknown_engine_exits_1_and_changes_nothing(home):
     before_cfg, before_unit = cfg.read_text(), unit.read_text()
     p = run(home, "--set", "gemma", "foo")
     assert p.returncode == 1
-    assert p.stdout == "ERROR: engine inválido 'foo' (usá tom/atomic/bonsai/cuda/bel/ingx/rstrata/strata)\n"
+    assert p.stdout == "ERROR: engine inválido 'foo' (usá tom/atomic/bonsai/cuda/bel/ingx/rstrata/strata/fermion)\n"
     assert cfg.read_text() == before_cfg and unit.read_text() == before_unit
     assert not calls.exists()
 
@@ -245,3 +267,58 @@ def test_symlinked_unit_is_written_through(home, tmp_path):
     assert run(home, "--set", "gemma").returncode == 0
     assert unit.is_symlink()
     assert "/models/gemma/" in real.read_text()
+
+
+# ---------- T14 (S11 e): an engine override is persisted only after a successful render ----------
+
+def test_failed_render_with_engine_override_leaves_config_unit_and_bak_untouched(home):
+    h, unit, _, calls = home
+    cfg = h / "models/gemma/config.toml"
+    bak = unit.parent / "llama-engine.container.bak"
+    bak.write_text("PREVIOUS BAK\n")
+    before_cfg, before_unit, before_bak = cfg.read_bytes(), unit.read_bytes(), bak.read_bytes()
+    before_tree = sorted(str(p.relative_to(h)) for p in h.rglob("*"))
+    for argv in (("gemma", "--set", "strata"), ("--set", "gemma", "strata")):  # extra = ["--jinja"] is not KEY=VALUE
+        p = run(home, *argv)
+        assert p.returncode == 1
+        assert p.stderr.startswith("ERROR: ") and "--jinja" in p.stderr
+        assert "persistente" not in p.stdout and "switch →" not in p.stdout
+        assert cfg.read_bytes() == before_cfg
+        assert unit.read_bytes() == before_unit and bak.read_bytes() == before_bak
+        assert sorted(str(x.relative_to(h)) for x in h.rglob("*")) == before_tree  # no temp copy left behind
+        assert not calls.exists()
+
+
+def test_successful_override_persists_after_render_and_keeps_file_mode(home):
+    h, unit, _, _ = home
+    cfg = h / "models/gemma/config.toml"
+    cfg.chmod(0o640)
+    p = run(home, "gemma", "--set", "rstrata")
+    assert p.returncode == 0, p.stderr
+    assert p.stdout.splitlines()[0] == "config.toml actualizado: llama-cuda → llama-rstrata (persistente)"
+    assert p.stdout.splitlines()[1] == "switch → alias=gemma engine=llama-rstrata"
+    assert cfg.read_text() == CUDA_CFG.replace('engine = "llama-cuda"', 'engine = "llama-rstrata"')
+    assert cfg.stat().st_mode & 0o777 == 0o640
+    assert sorted(x.name for x in cfg.parent.iterdir()) == ["config.toml"]
+
+
+def test_override_equal_to_current_engine_prints_no_persist_message(home):
+    h, _, _, _ = home
+    cfg = h / "models/gemma/config.toml"
+    p = run(home, "gemma", "--set", "cuda")
+    assert p.returncode == 0, p.stderr
+    assert "persistente" not in p.stdout
+    assert cfg.read_text() == CUDA_CFG
+
+
+def test_defer_with_override_does_not_persist(home, tmp_path):
+    h, unit, bin_, calls = home
+    (bin_ / "curl").write_text('#!/bin/sh\necho \'{"status":"loading"}\'\n')
+    cfg = h / "models/gemma/config.toml"
+    before_cfg, before_unit = cfg.read_bytes(), unit.read_bytes()
+    p = run(home, "gemma", "--set", "rstrata")
+    assert p.returncode == 2
+    assert "DEFER: engine ocupado (health=loading)" in p.stdout
+    assert cfg.read_bytes() == before_cfg and unit.read_bytes() == before_unit
+    assert sorted(x.name for x in cfg.parent.iterdir()) == ["config.toml"]
+    assert not calls.exists()
